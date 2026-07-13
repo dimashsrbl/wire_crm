@@ -1,0 +1,11 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "WireTech Integration Events",
+  "type": "object",
+  "properties": {
+    "event": { "type": "string" },
+    "payload": { "type": "object" },
+    "at": { "type": "string", "format": "date-time" }
+  },
+  "required": ["event", "payload"]
+}

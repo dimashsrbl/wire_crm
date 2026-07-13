@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+data/attachments/
+data/avatars/
+data/scheduler-status.json
+logs/
+backups/
+secrets/
+*.secret
+pgpass.conf
+*.egg-info/
+.pytest_cache/
+.mypy_cache/

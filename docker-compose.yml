@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: wiretech-crm-db
+    environment:
+      POSTGRES_USER: wiretech
+      POSTGRES_PASSWORD: wiretech
+      POSTGRES_DB: wiretech_crm
+    ports:
+      - "5433:5432"
+    volumes:
+      - wiretech_crm_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wiretech -d wiretech_crm"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  wiretech_crm_pg:

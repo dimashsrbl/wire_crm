@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# Production ASGI/WebSocket server used by backend.production_web.
+uvicorn[standard]>=0.32.0

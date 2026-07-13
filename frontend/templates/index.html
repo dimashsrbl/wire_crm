@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>WireTech — Задачи и согласования</title>
+  <link rel="icon" type="image/png" href="/static/images/favicon.png" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="loginOverlay" class="login-overlay hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <img src="/static/images/logo.png" alt="WireTech" class="brand-logo brand-logo-login" />
+        <p class="login-tagline">Система заявок и согласований</p>
+      </div>
+      <form id="loginForm" class="form-stack">
+        <label class="field">
+          <span>Логин</span>
+          <input id="loginInput" type="text" autocomplete="username" required />
+        </label>
+        <label class="field">
+          <span>Пароль</span>
+          <input id="passwordInput" type="password" autocomplete="current-password" required />
+        </label>
+        <p id="loginError" class="form-error hidden"></p>
+        <button type="submit" class="btn btn-primary btn-block">Войти в систему</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="appShell" class="app hidden">
+    <button id="sidebarBackdrop" class="sidebar-backdrop hidden" type="button" aria-label="Закрыть меню"></button>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head">
+        <img src="/static/images/logo.png" alt="WireTech" class="brand-logo brand-logo-sidebar" />
+        <div class="sidebar-head-user">
+          <div id="userLabel" class="sidebar-user"></div>
+        </div>
+      </div>
+      <nav id="mainNav" class="sidebar-nav"></nav>
+      <div class="sidebar-foot">
+        <a href="#notifications" id="notifBadge" class="notif-badge-link hidden"></a>
+        <button id="logoutBtn" class="btn btn-ghost btn-block">Выйти</button>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="main-header">
+        <button id="menuBtn" class="menu-btn" type="button" aria-label="Открыть меню" aria-controls="sidebar" aria-expanded="false">☰</button>
+        <h1 id="pageTitle">Входящие</h1>
+        <div id="headerActions"></div>
+      </header>
+      <section id="pageContent" class="main-content"></section>
+    </main>
+  </div>
+
+  <div id="modalOverlay" class="modal-overlay hidden">
+    <div class="modal" role="dialog">
+      <div class="modal-head">
+        <h2 id="modalTitle">Диалог</h2>
+        <button type="button" class="modal-close" onclick="closeModal()" aria-label="Закрыть">&times;</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFoot" class="modal-foot"></div>
+    </div>
+  </div>
+
+  <div id="profilePopover" class="profile-popover hidden" role="dialog" aria-label="Профиль сотрудника">
+    <button type="button" class="profile-popover-close" onclick="hideUserProfile()" aria-label="Закрыть">&times;</button>
+    <div id="profilePopoverBody"></div>
+  </div>
+
+  <div id="globalLoading" class="global-loading hidden" role="status" aria-live="polite">
+    <span class="spinner"></span><span>Загрузка…</span>
+  </div>
+  <div id="toastRegion" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
