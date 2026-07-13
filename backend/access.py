@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.models.orm import DepartmentHead, Request, RequestWatcher, User
+from backend.models.orm import DepartmentHead, Project, ProjectDepartment, ProjectMember, Request, RequestWatcher, User
 
 
 def is_head_of_department(db: Session, user_id: uuid.UUID, department_id: uuid.UUID) -> bool:
@@ -98,3 +98,74 @@ def validate_assignee_in_department(db: Session, assignee_id: uuid.UUID, departm
     if assignee.department_id != department_id:
         raise HTTPException(status_code=400, detail="Исполнитель должен быть из выбранного отдела")
     return assignee
+
+
+def get_project_member(db: Session, project_id: uuid.UUID, user_id: uuid.UUID) -> ProjectMember | None:
+    return db.scalar(
+        select(ProjectMember).where(ProjectMember.project_id == project_id, ProjectMember.user_id == user_id)
+    )
+
+
+def is_project_owner_or_manager(db: Session, project_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+    member = get_project_member(db, project_id, user_id)
+    return member is not None and member.role in {"owner", "manager"}
+
+
+def can_view_project(db: Session, user: dict[str, Any], project: Project) -> bool:
+    uid = uuid.UUID(user["id"])
+    role = user.get("role")
+
+    if role in {"admin", "management"}:
+        return True
+
+    if get_project_member(db, project.id, uid):
+        return True
+
+    if is_head_of_department(db, uid, project.owner_department_id):
+        return True
+
+    if role == "head" and user.get("department_id"):
+        user_dept = uuid.UUID(user["department_id"])
+        linked = db.scalar(
+            select(ProjectDepartment).where(
+                ProjectDepartment.project_id == project.id,
+                ProjectDepartment.department_id == user_dept,
+            )
+        )
+        if linked:
+            return True
+
+    return False
+
+
+def require_project_access(db: Session, user: dict[str, Any], project: Project) -> None:
+    if not can_view_project(db, user, project):
+        raise HTTPException(status_code=403, detail="Нет доступа к проекту")
+
+
+def can_create_project(user: dict[str, Any], db: Session) -> bool:
+    role = user.get("role")
+    if role in {"admin", "management"}:
+        return True
+    if role == "head":
+        uid = uuid.UUID(user["id"])
+        return db.scalar(select(DepartmentHead).where(DepartmentHead.user_id == uid)) is not None
+    return False
+
+
+def can_manage_project(db: Session, user: dict[str, Any], project: Project) -> bool:
+    role = user.get("role")
+    if role in {"admin", "management"}:
+        return True
+    uid = uuid.UUID(user["id"])
+    if project.owner_user_id == uid:
+        return True
+    if is_project_owner_or_manager(db, project.id, uid):
+        return True
+    if is_head_of_department(db, uid, project.owner_department_id):
+        return True
+    return False
+
+
+def can_manage_project_members(db: Session, user: dict[str, Any], project: Project) -> bool:
+    return can_manage_project(db, user, project)

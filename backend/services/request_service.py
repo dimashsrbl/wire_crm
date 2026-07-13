@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from backend.access import (
     can_edit_draft,
+    can_view_project,
     can_view_request,
     get_head_for_department,
     is_assignee,
@@ -249,6 +250,17 @@ def create_request(
 
     head = get_head_for_department(db, data["target_department_id"])
 
+    project_id = data.get("project_id")
+    project_task_id = data.get("project_task_id")
+    if project_id:
+        from backend.models.orm import Project
+
+        project = db.get(Project, project_id)
+        if not project:
+            raise HTTPException(status_code=400, detail="Проект не найден")
+        if not can_view_project(db, user, project):
+            raise HTTPException(status_code=403, detail="Нет доступа к проекту")
+
     req = Request(
         number=number,
         type_id=data["type_id"],
@@ -267,6 +279,8 @@ def create_request(
         form_schema_version=rt.schema_version,
         linked_doc_id=data.get("linked_doc_id"),
         linked_doc_title=data.get("linked_doc_title"),
+        project_id=project_id,
+        project_task_id=project_task_id,
     )
     db.add(req)
     db.flush()
@@ -286,6 +300,19 @@ def create_request(
         if not req.number.startswith("WT-"):
             req.number = next_request_number(db)
         _on_direct_assign(db, req, initiator_id)
+
+    if project_id:
+        from backend.models.orm import ProjectActivity
+
+        db.add(
+            ProjectActivity(
+                project_id=project_id,
+                actor_id=initiator_id,
+                event_type="project.request_linked",
+                message=f"Создана заявка {req.number}: {req.title}",
+                meta_json={"request_number": req.number, "request_id": str(req.id)},
+            )
+        )
 
     log_audit(
         db,

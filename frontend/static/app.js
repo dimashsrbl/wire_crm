@@ -27,7 +27,21 @@ const STATUS_LABELS = {
   in_progress: "В работе", review: "На проверке", revision: "Доработка", completed: "Выполнено",
   closed: "Закрыто", rejected: "Отклонено"
 };
-const PRIORITY_LABELS = { low: "Низкий", normal: "Обычный", high: "Высокий", urgent: "Срочный" };
+const PRIORITY_LABELS = { low: "Низкий", normal: "Обычный", high: "Высокий", urgent: "Срочный", critical: "Критический" };
+const PROJECT_STATUS_LABELS = {
+  draft: "Черновик", planning: "Планирование", active: "Активен", on_hold: "Пауза",
+  completed: "Завершён", cancelled: "Отменён", archived: "Архив",
+};
+const PROJECT_TYPE_LABELS = {
+  department: "Внутриотдельный", cross_department: "Межотдельный", company: "Компанийный", product: "Изделие",
+};
+const PROJECT_TASK_STATUS_LABELS = {
+  backlog: "Бэклог", todo: "К выполнению", in_progress: "В работе", review: "Проверка", done: "Готово", cancelled: "Отменено",
+};
+const PROJECT_PHASE_STATUS_LABELS = {
+  planned: "Запланирован", active: "В работе", done: "Завершён", blocked: "Заблокирован",
+};
+const PROJECT_VIEWS = { all: "Все", my: "Мои", department: "Отдела", active: "Активные", overdue: "Просрочка", archived: "Архив" };
 const ROLE_LABELS = { admin: "Администратор", management: "Руководство", head: "Руководитель отдела", employee: "Сотрудник" };
 
 function authHeaders(extra = {}) {
@@ -269,6 +283,12 @@ function formatDueDate(iso) {
   return `до ${day} ${month} ${year} г. ${hh}:${mm}`;
 }
 
+function formatDate(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return d.toLocaleDateString("ru", { day: "numeric", month: "short", year: "numeric" });
+}
+
 function toDateTimeLocal(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -332,6 +352,7 @@ function navItems() {
     { hash: "#chat", label: "Сообщения" },
     { hash: "#notifications", label: "Уведомления" },
     { hash: "#planner", label: "Мои задачи" },
+    { hash: "#projects", label: "Проекты" },
     { hash: "#profile", label: "Мой профиль" },
   ];
   const admin = role === "admin" ? [
@@ -3065,9 +3086,863 @@ function formatNotifDate(iso) {
   });
 }
 
+function projectViewKey() {
+  return sessionStorage.getItem("projectView") || "all";
+}
+
+function projectTabKey() {
+  return sessionStorage.getItem("projectTab") || "overview";
+}
+
+function canCreateProjects() {
+  return ["head", "management", "admin"].includes(currentUser?.role);
+}
+
+function projectProgressBar(percent, color = "blue") {
+  const p = Math.max(0, Math.min(100, Number(percent) || 0));
+  return `<div class="project-progress"><div class="project-progress-fill project-color-${color}" style="width:${p}%"></div></div><span class="project-progress-label">${p}%</span>`;
+}
+
+function projectCardHtml(p) {
+  const deptNames = (p.departments || []).map(d => d.department?.name || "").filter(Boolean).join(", ");
+  return `<article class="project-card card" onclick="navigate('#project/${p.id}')">
+    <div class="project-card-top">
+      <span class="project-code">${esc(p.code)}</span>
+      ${p.overdue ? `<span class="badge badge-danger">Просрочен</span>` : ""}
+      ${p.type === "cross_department" ? `<span class="badge badge-info">Межотдельный</span>` : ""}
+      ${p.priority === "critical" || p.priority === "high" ? `<span class="badge badge-warning">${PRIORITY_LABELS[p.priority] || p.priority}</span>` : ""}
+    </div>
+    <h3 class="project-card-title">${esc(p.name)}</h3>
+    <div class="project-card-meta muted">
+      ${esc(PROJECT_STATUS_LABELS[p.status] || p.status)} · ${esc(p.owner_department?.name || "")}
+      ${deptNames ? ` · ${esc(deptNames)}` : ""}
+    </div>
+    <div class="project-card-progress">${projectProgressBar(p.progress_percent, p.color)}</div>
+    <div class="project-card-footer muted">
+      ${p.due_at ? `До ${formatDate(p.due_at)}` : "Без срока"} · ${p.task_count || 0} задач · ${p.member_count || 0} участников
+    </div>
+  </article>`;
+}
+
+function projectNavItem(view, label, count) {
+  const active = projectViewKey() === view ? " active" : "";
+  const badge = count != null ? ` <span class="planner-nav-count">${count}</span>` : "";
+  return `<button type="button" class="planner-nav-item${active}" onclick="setProjectView('${view}')">${esc(label)}${badge}</button>`;
+}
+
+function setProjectView(view) {
+  sessionStorage.setItem("projectView", view);
+  renderRoute();
+}
+
+async function renderProjects() {
+  document.getElementById("pageTitle").textContent = "Проекты";
+  const view = projectViewKey();
+  document.getElementById("headerActions").innerHTML = canCreateProjects()
+    ? `<button type="button" class="btn btn-primary btn-sm" onclick="openProjectCreateModal()">+ Новый проект</button>`
+    : "";
+  document.getElementById("pageContent").innerHTML = `
+    <div class="projects-page">
+      <div class="planner-layout">
+        <aside class="planner-sidebar card">
+          <div class="planner-sidebar-head"><strong>Представления</strong></div>
+          <div id="projectNav" class="planner-nav"><p class="muted">Загрузка…</p></div>
+        </aside>
+        <section class="planner-main">
+          <div class="planner-toolbar card">
+            <div class="planner-filters">
+              <input id="projectSearch" class="input" placeholder="Поиск по названию или коду…" value="${esc(sessionStorage.getItem("projectSearch") || "")}" onkeydown="if(event.key==='Enter')applyProjectFilters()" />
+              <select id="projectTypeFilter" class="select">
+                <option value="">Все типы</option>
+                ${Object.entries(PROJECT_TYPE_LABELS).map(([k, v]) => `<option value="${k}"${sessionStorage.getItem("projectType") === k ? " selected" : ""}>${v}</option>`).join("")}
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="applyProjectFilters()">Применить</button>
+            </div>
+            <div id="projectStats" class="planner-stats muted">Загрузка…</div>
+          </div>
+          <div id="projectGrid" class="project-grid"><p class="muted" style="padding:20px">Загрузка…</p></div>
+        </section>
+      </div>
+    </div>`;
+
+  const params = new URLSearchParams({ view });
+  const q = sessionStorage.getItem("projectSearch");
+  const type = sessionStorage.getItem("projectType");
+  if (q) params.set("q", q);
+  if (type) params.set("type", type);
+  const [items, summary] = await Promise.all([
+    api(`/api/projects?${params}`),
+    api("/api/projects/summary"),
+  ]);
+  window._projectItems = items;
+  document.getElementById("projectNav").innerHTML = `
+    ${projectNavItem("all", "Все", summary.all)}
+    ${projectNavItem("my", "Мои", summary.my)}
+    ${projectNavItem("department", "Отдела", summary.department)}
+    ${projectNavItem("active", "Активные", summary.active)}
+    ${projectNavItem("overdue", "Просрочка", summary.overdue)}
+    ${projectNavItem("archived", "Архив", summary.archived)}`;
+  document.getElementById("projectStats").textContent =
+    `${PROJECT_VIEWS[view] || "Проекты"} · ${items.length} проектов`;
+  document.getElementById("projectGrid").innerHTML = items.length
+    ? items.map(projectCardHtml).join("")
+    : `<div class="empty-state"><p>${canCreateProjects() ? "Проектов пока нет — создайте первый" : "Проектов пока нет"}</p></div>`;
+}
+
+function applyProjectFilters() {
+  sessionStorage.setItem("projectSearch", document.getElementById("projectSearch")?.value.trim() || "");
+  sessionStorage.setItem("projectType", document.getElementById("projectTypeFilter")?.value || "");
+  renderRoute();
+}
+
+async function openProjectCreateModal() {
+  if (!state.departments.length) state.departments = await api("/api/departments");
+  const templates = await api("/api/projects/templates");
+  const deptOptions = state.departments.map(d =>
+    `<option value="${d.id}"${currentUser?.department_id === d.id ? " selected" : ""}>${esc(d.name)}</option>`
+  ).join("");
+  openModal(
+    "Новый проект",
+    `<div class="form-stack">
+      <label class="field"><span>Название</span><input id="projectCreateName" class="input" required /></label>
+      <label class="field"><span>Описание</span><textarea id="projectCreateDesc" class="textarea" rows="4"></textarea></label>
+      <label class="field"><span>Тип</span>
+        <select id="projectCreateType" class="select">${Object.entries(PROJECT_TYPE_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+      </label>
+      <label class="field"><span>Отдел-владелец</span><select id="projectCreateDept" class="select">${deptOptions}</select></label>
+      <label class="field"><span>Приоритет</span>
+        <select id="projectCreatePriority" class="select">${Object.entries(PRIORITY_LABELS).filter(([k]) => k !== "urgent").map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+      </label>
+      <label class="field"><span>Срок</span><input id="projectCreateDue" type="date" class="input" /></label>
+      <label class="field"><span>Изделие</span><input id="projectCreateProduct" class="input" placeholder="SOVA, CTIS…" /></label>
+      <label class="field"><span>Шаблон</span>
+        <select id="projectCreateTemplate" class="select"><option value="">Без шаблона</option>${templates.map(t => `<option value="${t.code}">${esc(t.name)}</option>`).join("")}</select>
+      </label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" onclick="saveProjectCreate()">Создать</button>`
+  );
+}
+
+async function saveProjectCreate() {
+  const name = document.getElementById("projectCreateName").value.trim();
+  if (!name) return toast("Укажите название", "error");
+  const dueRaw = document.getElementById("projectCreateDue").value;
+  const body = {
+    name,
+    description: document.getElementById("projectCreateDesc").value.trim(),
+    type: document.getElementById("projectCreateType").value,
+    owner_department_id: document.getElementById("projectCreateDept").value,
+    priority: document.getElementById("projectCreatePriority").value,
+    product_code: document.getElementById("projectCreateProduct").value.trim() || null,
+    template_code: document.getElementById("projectCreateTemplate").value || null,
+  };
+  if (dueRaw) body.due_at = new Date(`${dueRaw}T18:00:00`).toISOString();
+  const project = await api("/api/projects", { method: "POST", body: JSON.stringify(body) });
+  closeModal();
+  navigate(`#project/${project.id}`);
+}
+
+async function renderProject(projectId) {
+  const tab = projectTabKey();
+  const project = await api(`/api/projects/${projectId}`);
+  window._currentProject = project;
+  document.getElementById("pageTitle").textContent = project.name;
+  document.getElementById("headerActions").innerHTML = project.can_manage
+    ? `<button type="button" class="btn btn-secondary btn-sm" onclick="openProjectStatusModal('${project.id}')">Статус</button>`
+    : "";
+  const tabs = [
+    ["overview", "Обзор"], ["tasks", "Задачи"], ["phases", "Этапы"],
+    ["requests", "Заявки"], ["team", "Команда"], ["activity", "Лента"],
+  ];
+  document.getElementById("pageContent").innerHTML = `
+    <div class="project-detail-page">
+      <div class="project-detail-hero card">
+        <button type="button" class="btn btn-link project-back" onclick="navigate('#projects')">← Проекты</button>
+        <div class="project-detail-head">
+          <div>
+            <div class="project-detail-code">${esc(project.code)}</div>
+            <h2>${esc(project.name)}</h2>
+            <div class="project-detail-meta">
+              <span class="badge">${esc(PROJECT_STATUS_LABELS[project.status] || project.status)}</span>
+              <span class="badge">${esc(PROJECT_TYPE_LABELS[project.type] || project.type)}</span>
+              <span class="badge">${esc(PRIORITY_LABELS[project.priority] || project.priority)}</span>
+              ${project.overdue ? `<span class="badge badge-danger">Просрочен</span>` : ""}
+            </div>
+          </div>
+          <div class="project-detail-progress-wrap">${projectProgressBar(project.progress_percent, project.color)}</div>
+        </div>
+      </div>
+      <div class="tabs project-tabs">${tabs.map(([k, l]) =>
+        `<button type="button" class="tab${tab === k ? " active" : ""}" onclick="sessionStorage.setItem('projectTab','${k}');renderRoute()">${l}</button>`
+      ).join("")}</div>
+      <div id="projectTabBody" class="card project-tab-body"><p class="muted" style="padding:20px">Загрузка…</p></div>
+    </div>`;
+  await loadProjectTab(projectId, tab);
+}
+
+async function loadProjectTab(projectId, tab) {
+  const project = window._currentProject;
+  const el = document.getElementById("projectTabBody");
+  if (!el || !project) return;
+  if (tab === "overview") {
+    const [phases, tasks, activity] = await Promise.all([
+      api(`/api/projects/${projectId}/phases`),
+      api(`/api/projects/${projectId}/tasks`),
+      api(`/api/projects/${projectId}/activity?limit=8`),
+    ]);
+    const blockers = tasks.filter(t => t.blocked_reason || (!t.assignee_id && t.status !== "done"));
+    const deadlines = [...phases.filter(p => p.due_at), ...tasks.filter(t => t.due_at && t.status !== "done")]
+      .sort((a, b) => new Date(a.due_at) - new Date(b.due_at)).slice(0, 5);
+    el.innerHTML = `
+      <div class="project-overview-grid">
+        <section>
+          <h3>Описание</h3>
+          <p>${esc(project.description || "—")}</p>
+          <h3>Отделы</h3>
+          <ul class="project-dept-list">${(project.departments || []).map(d =>
+            `<li><strong>${esc(d.department?.name || "")}</strong> · ${esc(d.role)}${d.coordinator ? ` · ${esc(d.coordinator.display_name)}` : ""}</li>`
+          ).join("") || "<li class='muted'>—</li>"}</ul>
+        </section>
+        <section>
+          <h3>Ближайшие сроки</h3>
+          <ul>${deadlines.map(item => `<li>${esc(item.name || item.title)} — ${formatDate(item.due_at)}</li>`).join("") || "<li class='muted'>Нет сроков</li>"}</ul>
+          <h3>Блокеры</h3>
+          <ul>${blockers.map(t => `<li>⚠ ${esc(t.title)}${t.blocked_reason ? `: ${esc(t.blocked_reason)}` : " — нет исполнителя"}</li>`).join("") || "<li class='muted'>Нет блокеров</li>"}</ul>
+        </section>
+      </div>
+      <h3>Последние события</h3>
+      <div class="project-activity-list">${activity.map(a =>
+        `<div class="project-activity-item"><span class="muted">${formatNotifDate(a.created_at)}</span> · ${esc(a.message)}</div>`
+      ).join("") || "<p class='muted'>Пока пусто</p>"}</div>`;
+    return;
+  }
+  if (tab === "tasks") return renderProjectTasks(projectId, el);
+  if (tab === "phases") return renderProjectPhases(projectId, el);
+  if (tab === "requests") {
+    const rows = await api(`/api/projects/${projectId}/requests`);
+    el.innerHTML = `
+      <div class="toolbar" style="margin-bottom:12px">
+        <button type="button" class="btn btn-primary btn-sm" onclick="openProjectRequestModal('${projectId}')">+ Создать заявку</button>
+      </div>
+      ${rows.length
+        ? `<div class="table-wrap"><table class="table"><thead><tr><th>Номер</th><th>Тема</th><th>Статус</th><th>Срок</th></tr></thead>
+          <tbody>${rows.map(r => `<tr onclick="navigate('#request/${r.number}')" style="cursor:pointer"><td>${esc(r.number)}</td><td>${esc(r.title)}</td><td>${badge(r.status)}</td><td>${r.due_at ? formatDate(r.due_at) : "—"}</td></tr>`).join("")}</tbody></table></div>`
+        : `<div class="empty-state"><p>Связанных заявок пока нет. Создайте заявку — она автоматически привяжется к проекту.</p></div>`}`;
+    return;
+  }
+  if (tab === "team") return renderProjectTeam(projectId, el);
+  if (tab === "activity") return renderProjectFeed(projectId, el);
+}
+
+function projectFeedPostHtml(projectId, post) {
+  const replies = post.replies || [];
+  return `<article class="project-feed-post card">
+    <div class="project-feed-post-head">
+      ${userAvatarHtml(post.author, "md", true, post.author?.id)}
+      <div class="project-feed-post-meta">
+        <strong>${esc(post.author?.display_name || "—")}</strong>
+        <span class="muted">${formatNotifDate(post.created_at)}</span>
+      </div>
+    </div>
+    <div class="project-feed-post-body">${esc(post.body)}</div>
+    <div class="project-feed-replies" id="feedReplies-${post.id}">
+      ${replies.length ? replies.map(r => `
+        <div class="project-feed-reply">
+          <div class="project-feed-reply-head">
+            ${userAvatarHtml(r.author, "sm", true, r.author?.id)}
+            <strong>${esc(r.author?.display_name || "—")}</strong>
+            <span class="muted">${formatNotifDate(r.created_at)}</span>
+          </div>
+          <div class="project-feed-reply-body">${esc(r.body)}</div>
+        </div>`).join("") : ""}
+    </div>
+    <form class="project-feed-reply-form" onsubmit="submitProjectFeedReply(event,'${projectId}','${post.id}')">
+      <input id="feedReply-${post.id}" class="input" placeholder="Написать ответ…" required />
+      <button type="submit" class="btn btn-secondary btn-sm">Ответить</button>
+    </form>
+  </article>`;
+}
+
+async function renderProjectFeed(projectId, el) {
+  const feed = await api(`/api/projects/${projectId}/feed?limit=50`);
+  const user = state.user || {};
+  el.innerHTML = `
+    <div class="project-feed">
+      <div class="project-feed-composer card">
+        <div class="project-feed-composer-head">
+          ${userAvatarHtml(user, "md")}
+          <div>
+            <div class="project-feed-composer-title">Доска проекта</div>
+            <div class="muted">Поделитесь новостью, вопросом или идеей — увидят все участники</div>
+          </div>
+        </div>
+        <textarea id="projectFeedInput" class="textarea" rows="3" placeholder="Что нового по проекту?"></textarea>
+        <div class="project-feed-composer-actions">
+          <button type="button" class="btn btn-primary btn-sm" onclick="submitProjectFeedPost('${projectId}')">Опубликовать</button>
+        </div>
+      </div>
+      <div class="project-feed-posts">
+        ${feed.posts?.length
+          ? feed.posts.map(p => projectFeedPostHtml(projectId, p)).join("")
+          : `<div class="empty-state"><p>Пока нет записей. Напишите первое сообщение для команды.</p></div>`}
+      </div>
+      ${feed.activity?.length ? `
+        <details class="project-feed-events card">
+          <summary>События проекта <span class="muted">(${feed.activity.length})</span></summary>
+          <div class="project-activity-list">
+            ${feed.activity.map(a => `
+              <div class="project-activity-item project-feed-event">
+                <span class="muted">${formatNotifDate(a.created_at)}</span>
+                <strong>${esc(a.actor?.display_name || "Система")}</strong>
+                <span>${esc(a.message)}</span>
+              </div>`).join("")}
+          </div>
+        </details>` : ""}
+    </div>`;
+}
+
+async function submitProjectFeedPost(projectId) {
+  const body = document.getElementById("projectFeedInput")?.value.trim();
+  if (!body) return toast("Напишите сообщение", "error");
+  await api(`/api/projects/${projectId}/comments`, { method: "POST", body: JSON.stringify({ body }) });
+  toast("Запись опубликована", "success");
+  sessionStorage.setItem("projectTab", "activity");
+  renderRoute();
+}
+
+async function submitProjectFeedReply(e, projectId, postId) {
+  e.preventDefault();
+  const input = document.getElementById(`feedReply-${postId}`);
+  const body = input?.value.trim();
+  if (!body) return;
+  await api(`/api/projects/${projectId}/comments/${postId}/replies`, { method: "POST", body: JSON.stringify({ body }) });
+  input.value = "";
+  sessionStorage.setItem("projectTab", "activity");
+  renderRoute();
+}
+
+async function renderProjectTasks(projectId, el) {
+  const project = window._currentProject;
+  const [tasks, phases] = await Promise.all([
+    api(`/api/projects/${projectId}/tasks`),
+    api(`/api/projects/${projectId}/phases`),
+  ]);
+  window._projectTasks = tasks;
+  window._projectPhases = phases;
+  const phaseFilter = sessionStorage.getItem("projectTaskPhaseFilter") || "";
+  const filtered = phaseFilter ? tasks.filter(t => t.phase_id === phaseFilter) : tasks;
+  const cols = ["backlog", "todo", "in_progress", "review", "done"];
+  el.innerHTML = `
+    <div class="toolbar project-task-toolbar">
+      ${project.can_manage || project.my_role ? `<button type="button" class="btn btn-primary btn-sm" onclick="openProjectTaskModal('${projectId}')">+ Задача</button>` : ""}
+      <select id="projectTaskPhaseFilter" class="select" onchange="sessionStorage.setItem('projectTaskPhaseFilter',this.value);renderRoute()">
+        <option value="">Все этапы</option>
+        ${phases.map(p => `<option value="${p.id}"${phaseFilter === p.id ? " selected" : ""}>${esc(p.name)}</option>`).join("")}
+      </select>
+    </div>
+    <div class="grid-kanban project-kanban">${cols.map(st => `
+      <div class="kanban-col" data-status="${st}" ondragover="projectKanbanDragOver(event)" ondragleave="this.classList.remove('drag-over')" ondrop="projectKanbanDrop(event,'${projectId}','${st}')">
+        <div class="kanban-col-title">${PROJECT_TASK_STATUS_LABELS[st]} · ${filtered.filter(t => t.status === st).length}</div>
+        <div class="kanban-items">${filtered.filter(t => t.status === st).map(t => `
+          <article class="request-card project-task-card" draggable="true" ondragstart="window._projectTaskDragging=true;event.dataTransfer.setData('text/plain','${t.id}')" ondragend="setTimeout(()=>{window._projectTaskDragging=false},0)" onclick="if(window._projectTaskDragging)return;openProjectTaskPanel('${projectId}','${t.id}')">
+            <div class="project-task-title">${esc(t.title)}</div>
+            <div class="muted" style="font-size:12px">${esc(t.assignee?.display_name || "Без исполнителя")}${t.due_at ? ` · ${formatDate(t.due_at)}` : ""}</div>
+            ${phases.find(p => p.id === t.phase_id) ? `<span class="badge badge-info">${esc(phases.find(p => p.id === t.phase_id).name)}</span>` : ""}
+            ${t.blocked_reason ? `<div class="badge badge-danger">Блокер</div>` : ""}
+          </article>`).join("") || '<p class="muted" style="font-size:12px">—</p>'}
+        </div>
+      </div>`).join("")}</div>`;
+}
+
+function projectKanbanDragOver(e) { e.preventDefault(); e.currentTarget.classList.add("drag-over"); }
+
+async function projectKanbanDrop(e, projectId, status) {
+  e.preventDefault();
+  e.currentTarget.classList.remove("drag-over");
+  const taskId = e.dataTransfer.getData("text/plain");
+  if (!taskId) return;
+  await api(`/api/projects/${projectId}/tasks/${taskId}/move`, {
+    method: "POST",
+    body: JSON.stringify({ status }),
+  });
+  renderRoute();
+}
+
+async function openProjectTaskModal(projectId, presetPhaseId) {
+  if (!state.users.length) state.users = await api("/api/users");
+  const phases = await api(`/api/projects/${projectId}/phases`);
+  openModal(
+    "Новая задача",
+    `<div class="form-stack">
+      <label class="field"><span>Название</span><input id="projectTaskTitle" class="input" required /></label>
+      <label class="field"><span>Описание</span><textarea id="projectTaskDesc" class="textarea" rows="3"></textarea></label>
+      <label class="field"><span>Этап</span><select id="projectTaskPhase" class="select"><option value="">Без этапа</option>${phases.map(p => `<option value="${p.id}"${presetPhaseId === p.id ? " selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
+      <label class="field"><span>Исполнитель</span><select id="projectTaskAssignee" class="select"><option value="">Не назначен</option>${state.users.map(u => `<option value="${u.id}">${esc(u.display_name)}</option>`).join("")}</select></label>
+      <label class="field"><span>Срок</span><input id="projectTaskDue" type="date" class="input" /></label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" onclick="saveProjectTask('${projectId}')">Создать</button>`
+  );
+}
+
+async function saveProjectTask(projectId) {
+  const title = document.getElementById("projectTaskTitle").value.trim();
+  if (!title) return toast("Укажите название", "error");
+  const dueRaw = document.getElementById("projectTaskDue").value;
+  const body = {
+    title,
+    description: document.getElementById("projectTaskDesc").value.trim(),
+    phase_id: document.getElementById("projectTaskPhase").value || null,
+    assignee_id: document.getElementById("projectTaskAssignee").value || null,
+  };
+  if (dueRaw) body.due_at = new Date(`${dueRaw}T18:00:00`).toISOString();
+  await api(`/api/projects/${projectId}/tasks`, { method: "POST", body: JSON.stringify(body) });
+  closeModal();
+  sessionStorage.setItem("projectTab", "tasks");
+  renderRoute();
+}
+
+async function renderProjectPhases(projectId, el) {
+  const project = window._currentProject;
+  const phases = await api(`/api/projects/${projectId}/phases`);
+  window._projectPhases = phases;
+  el.innerHTML = `
+    <div class="toolbar" style="margin-bottom:12px">
+      ${project.can_manage ? `<button type="button" class="btn btn-primary btn-sm" onclick="openProjectPhaseModal('${projectId}')">+ Этап</button>` : ""}
+    </div>
+    <div class="project-timeline">${phases.length ? phases.map(p => `
+      <div class="project-phase-chip project-phase-${p.status} project-phase-clickable" onclick="openProjectPhasePanel('${projectId}','${p.id}')">
+        <div class="project-phase-name">${esc(p.name)}</div>
+        <div class="project-phase-meta">${esc(PROJECT_PHASE_STATUS_LABELS[p.status] || p.status)}${p.due_at ? ` · до ${formatDate(p.due_at)}` : ""}</div>
+        <div class="project-phase-stats muted">${p.task_count || 0} задач · ${p.comment_count || 0} коммент.</div>
+        ${project.can_manage ? `<div class="project-phase-actions" onclick="event.stopPropagation()">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openProjectPhaseEditModal('${projectId}','${p.id}')">Изменить</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="toggleProjectPhaseDone('${projectId}','${p.id}','${p.status}')">${p.status === "done" ? "Вернуть" : "Завершить"}</button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="deleteProjectPhase('${projectId}','${p.id}')">Удалить</button>
+        </div>` : ""}
+      </div>`).join('<div class="project-timeline-arrow">→</div>') : `<div class="empty-state"><p>Добавьте первый этап проекта</p></div>`}
+    </div>`;
+}
+
+async function openProjectPhaseModal(projectId) {
+  openModal(
+    "Новый этап",
+    `<div class="form-stack">
+      <label class="field"><span>Название</span><input id="projectPhaseName" class="input" required /></label>
+      <label class="field"><span>Описание</span><textarea id="projectPhaseDesc" class="textarea" rows="3"></textarea></label>
+      <label class="field"><span>Срок</span><input id="projectPhaseDue" type="date" class="input" /></label>
+      <label class="field"><span>Вес</span><input id="projectPhaseWeight" type="number" min="1" max="100" class="input" value="1" /></label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" onclick="saveProjectPhase('${projectId}')">Создать</button>`
+  );
+}
+
+async function saveProjectPhase(projectId) {
+  const name = document.getElementById("projectPhaseName").value.trim();
+  if (!name) return toast("Укажите название", "error");
+  const dueRaw = document.getElementById("projectPhaseDue").value;
+  const body = {
+    name,
+    description: document.getElementById("projectPhaseDesc").value.trim(),
+    weight: Number(document.getElementById("projectPhaseWeight").value || 1),
+  };
+  if (dueRaw) body.due_at = new Date(`${dueRaw}T18:00:00`).toISOString();
+  await api(`/api/projects/${projectId}/phases`, { method: "POST", body: JSON.stringify(body) });
+  closeModal();
+  sessionStorage.setItem("projectTab", "phases");
+  renderRoute();
+}
+
+async function toggleProjectPhaseDone(projectId, phaseId, status) {
+  await api(`/api/projects/${projectId}/phases/${phaseId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status: status === "done" ? "planned" : "done" }),
+  });
+  renderRoute();
+}
+
+function projectCommentsHtml(comments) {
+  if (!comments?.length) return `<p class="muted">Комментариев пока нет</p>`;
+  return `<div class="project-comments-thread">${comments.map(c => `
+    <div class="project-comment">
+      <div class="project-comment-head"><strong>${esc(c.author?.display_name || "—")}</strong> <span class="muted">${formatNotifDate(c.created_at)}</span></div>
+      <div class="project-comment-body">${esc(c.body)}</div>
+    </div>`).join("")}</div>`;
+}
+
+async function openProjectPhasePanel(projectId, phaseId) {
+  const phase = await api(`/api/projects/${projectId}/phases/${phaseId}`);
+  openModal(
+    phase.name,
+    `<div class="project-detail-panel">
+      <div class="project-detail-meta-row">
+        <span class="badge">${esc(PROJECT_PHASE_STATUS_LABELS[phase.status] || phase.status)}</span>
+        ${phase.due_at ? `<span class="muted">Срок: ${formatDate(phase.due_at)}</span>` : ""}
+        <span class="muted">Вес: ${phase.weight}</span>
+      </div>
+      <p>${esc(phase.description || "Без описания")}</p>
+      ${phase.blocked_reason ? `<div class="badge badge-danger">Блокер: ${esc(phase.blocked_reason)}</div>` : ""}
+      <h4>Задачи этапа (${phase.tasks?.length || 0})</h4>
+      <div class="project-mini-list">${(phase.tasks || []).map(t => `
+        <button type="button" class="project-mini-item" onclick="closeModal();openProjectTaskPanel('${projectId}','${t.id}')">
+          <span>${esc(t.title)}</span>
+          <span class="muted">${esc(PROJECT_TASK_STATUS_LABELS[t.status] || t.status)}</span>
+        </button>`).join("") || "<p class='muted'>Задач нет</p>"}</div>
+      ${phase.can_manage ? `<button type="button" class="btn btn-secondary btn-sm" onclick="closeModal();openProjectTaskModal('${projectId}','${phaseId}')">+ Задача в этап</button>` : ""}
+      <h4>Комментарии</h4>
+      <div id="phaseCommentsBody">${projectCommentsHtml(phase.comments)}</div>
+      <form class="project-comment-form" onsubmit="submitPhaseComment(event,'${projectId}','${phaseId}')">
+        <textarea id="phaseCommentInput" class="textarea" rows="3" placeholder="Написать комментарий…" required></textarea>
+        <button type="submit" class="btn btn-primary btn-sm">Отправить</button>
+      </form>
+    </div>`,
+    phase.can_manage
+      ? `<button type="button" class="btn btn-secondary" onclick="closeModal();openProjectPhaseEditModal('${projectId}','${phaseId}')">Изменить</button>
+         <button type="button" class="btn btn-danger" onclick="deleteProjectPhase('${projectId}','${phaseId}',true)">Удалить</button>
+         <button type="button" class="btn btn-secondary" onclick="closeModal()">Закрыть</button>`
+      : `<button type="button" class="btn btn-secondary" onclick="closeModal()">Закрыть</button>`
+  );
+}
+
+async function submitPhaseComment(e, projectId, phaseId) {
+  e.preventDefault();
+  const body = document.getElementById("phaseCommentInput")?.value.trim();
+  if (!body) return;
+  await api(`/api/projects/${projectId}/phases/${phaseId}/comments`, {
+    method: "POST",
+    body: JSON.stringify({ body }),
+  });
+  openProjectPhasePanel(projectId, phaseId);
+}
+
+async function openProjectTaskPanel(projectId, taskId) {
+  const task = await api(`/api/projects/${projectId}/tasks/${taskId}`);
+  const phases = window._projectPhases || await api(`/api/projects/${projectId}/phases`);
+  openModal(
+    task.title,
+    `<div class="project-detail-panel">
+      <div class="project-detail-meta-row">
+        <span class="badge">${esc(PROJECT_TASK_STATUS_LABELS[task.status] || task.status)}</span>
+        <span class="badge">${esc(PRIORITY_LABELS[task.priority] || task.priority)}</span>
+        ${task.phase_name ? `<span class="badge badge-info">${esc(task.phase_name)}</span>` : ""}
+      </div>
+      <p>${esc(task.description || "Без описания")}</p>
+      <div class="muted">Исполнитель: ${esc(task.assignee?.display_name || "не назначен")}${task.due_at ? ` · Срок: ${formatDate(task.due_at)}` : ""}</div>
+      ${task.blocked_reason ? `<div class="badge badge-danger">Блокер: ${esc(task.blocked_reason)}</div>` : ""}
+      ${task.can_edit ? `
+        <div class="form-stack" style="margin-top:12px">
+          <label class="field"><span>Этап</span>
+            <select id="taskPanelPhase" class="select">
+              <option value="">Без этапа</option>
+              ${phases.map(p => `<option value="${p.id}"${task.phase_id === p.id ? " selected" : ""}>${esc(p.name)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field"><span>Статус</span>
+            <select id="taskPanelStatus" class="select">
+              ${Object.entries(PROJECT_TASK_STATUS_LABELS).map(([k, v]) => `<option value="${k}"${task.status === k ? " selected" : ""}>${v}</option>`).join("")}
+            </select>
+          </label>
+        </div>` : ""}
+      <h4>Комментарии</h4>
+      <div id="taskCommentsBody">${projectCommentsHtml(task.comments)}</div>
+      <form class="project-comment-form" onsubmit="submitTaskComment(event,'${projectId}','${taskId}')">
+        <textarea id="taskCommentInput" class="textarea" rows="3" placeholder="Написать комментарий…" required></textarea>
+        <button type="submit" class="btn btn-primary btn-sm">Отправить</button>
+      </form>
+    </div>`,
+    task.can_edit
+      ? `<button type="button" class="btn btn-primary" onclick="saveProjectTaskPanel('${projectId}','${taskId}')">Сохранить</button>
+         ${task.can_manage ? `<button type="button" class="btn btn-danger" onclick="deleteProjectTask('${projectId}','${taskId}',true)">Удалить</button>` : ""}
+         <button type="button" class="btn btn-secondary" onclick="closeModal()">Закрыть</button>`
+      : `<button type="button" class="btn btn-secondary" onclick="closeModal()">Закрыть</button>`
+  );
+}
+
+async function submitTaskComment(e, projectId, taskId) {
+  e.preventDefault();
+  const body = document.getElementById("taskCommentInput")?.value.trim();
+  if (!body) return;
+  await api(`/api/projects/${projectId}/tasks/${taskId}/comments`, {
+    method: "POST",
+    body: JSON.stringify({ body }),
+  });
+  openProjectTaskPanel(projectId, taskId);
+}
+
+async function saveProjectTaskPanel(projectId, taskId) {
+  const body = {
+    phase_id: document.getElementById("taskPanelPhase")?.value || null,
+    status: document.getElementById("taskPanelStatus")?.value,
+  };
+  await api(`/api/projects/${projectId}/tasks/${taskId}`, { method: "PATCH", body: JSON.stringify(body) });
+  closeModal();
+  sessionStorage.setItem("projectTab", "tasks");
+  renderRoute();
+}
+
+async function deleteProjectTask(projectId, taskId, fromModal) {
+  if (!await confirmModal("Удалить задачу?", "Удаление", true)) return;
+  await api(`/api/projects/${projectId}/tasks/${taskId}`, { method: "DELETE" });
+  if (fromModal) closeModal();
+  sessionStorage.setItem("projectTab", "tasks");
+  renderRoute();
+}
+
+async function openProjectPhaseEditModal(projectId, phaseId) {
+  const phase = await api(`/api/projects/${projectId}/phases/${phaseId}`);
+  const dueVal = phase.due_at ? phase.due_at.slice(0, 10) : "";
+  openModal(
+    "Редактировать этап",
+    `<div class="form-stack">
+      <label class="field"><span>Название</span><input id="projectPhaseEditName" class="input" value="${esc(phase.name)}" required /></label>
+      <label class="field"><span>Описание</span><textarea id="projectPhaseEditDesc" class="textarea" rows="3">${esc(phase.description || "")}</textarea></label>
+      <label class="field"><span>Статус</span>
+        <select id="projectPhaseEditStatus" class="select">${Object.entries(PROJECT_PHASE_STATUS_LABELS).map(([k, v]) => `<option value="${k}"${phase.status === k ? " selected" : ""}>${v}</option>`).join("")}</select>
+      </label>
+      <label class="field"><span>Срок</span><input id="projectPhaseEditDue" type="date" class="input" value="${dueVal}" /></label>
+      <label class="field"><span>Вес</span><input id="projectPhaseEditWeight" type="number" min="1" max="100" class="input" value="${phase.weight || 1}" /></label>
+      <label class="field"><span>Причина блокировки</span><input id="projectPhaseEditBlocker" class="input" value="${esc(phase.blocked_reason || "")}" placeholder="Если этап заблокирован" /></label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" onclick="saveProjectPhaseEdit('${projectId}','${phaseId}')">Сохранить</button>`
+  );
+}
+
+async function saveProjectPhaseEdit(projectId, phaseId) {
+  const dueRaw = document.getElementById("projectPhaseEditDue").value;
+  const body = {
+    name: document.getElementById("projectPhaseEditName").value.trim(),
+    description: document.getElementById("projectPhaseEditDesc").value.trim(),
+    status: document.getElementById("projectPhaseEditStatus").value,
+    weight: Number(document.getElementById("projectPhaseEditWeight").value || 1),
+    blocked_reason: document.getElementById("projectPhaseEditBlocker").value.trim() || null,
+    due_at: dueRaw ? new Date(`${dueRaw}T18:00:00`).toISOString() : null,
+  };
+  await api(`/api/projects/${projectId}/phases/${phaseId}`, { method: "PATCH", body: JSON.stringify(body) });
+  closeModal();
+  sessionStorage.setItem("projectTab", "phases");
+  renderRoute();
+}
+
+async function deleteProjectPhase(projectId, phaseId, fromModal) {
+  if (!await confirmModal("Удалить этап? Задачи останутся в проекте без этапа.", "Удаление", true)) return;
+  await api(`/api/projects/${projectId}/phases/${phaseId}`, { method: "DELETE" });
+  if (fromModal) closeModal();
+  sessionStorage.setItem("projectTab", "phases");
+  renderRoute();
+}
+
+async function openProjectRequestModal(projectId) {
+  if (!state.requestTypes.length) state.requestTypes = await api("/api/request-types");
+  if (!state.departments.length) state.departments = await api("/api/departments");
+  const project = window._currentProject;
+  openModal(
+    "Новая заявка из проекта",
+    `<div class="form-stack">
+      <p class="field-hint">Заявка будет автоматически привязана к проекту <strong>${esc(project?.name || "")}</strong>.</p>
+      <label class="field"><span>Тип заявки</span>
+        <select id="prType" class="select" onchange="projectRequestTypeChanged()">${state.requestTypes.map(t => `<option value="${t.id}" data-dept="${t.target_department_id || ""}">${esc(t.name)}</option>`).join("")}</select>
+      </label>
+      <label class="field"><span>Целевой отдел</span>
+        <select id="prDept" class="select" onchange="loadProjectRequestAssignees()">${state.departments.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join("")}</select>
+      </label>
+      <fieldset class="field"><span>Кому назначить</span>
+        <div class="radio-row">
+          <label class="radio-label"><input type="radio" name="prScope" value="department" checked onchange="toggleProjectRequestAssignee()" /> Весь отдел</label>
+          <label class="radio-label"><input type="radio" name="prScope" value="person" onchange="toggleProjectRequestAssignee()" /> Конкретный сотрудник</label>
+        </div>
+      </fieldset>
+      <label class="field" id="prAssigneeWrap" style="display:none"><span>Исполнитель</span><select id="prAssignee" class="select"></select></label>
+      <label class="field"><span>Заголовок</span><input id="prTitle" class="input" required placeholder="Кратко опишите поручение" /></label>
+      <label class="field"><span>Описание</span><textarea id="prDesc" class="textarea" rows="3"></textarea></label>
+      <label class="field"><span>Приоритет</span>
+        <select id="prPriority" class="select">${Object.entries(PRIORITY_LABELS).filter(([k]) => k !== "critical").map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+      </label>
+      <label class="field"><span>Срок</span><input id="prDue" type="datetime-local" class="input" /></label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-secondary" onclick="saveProjectRequest('${projectId}',false)">Черновик</button>
+     <button type="button" class="btn btn-primary" onclick="saveProjectRequest('${projectId}',true)">Отправить</button>`
+  );
+  document.getElementById("prDue").value = defaultDueLocal(1);
+  projectRequestTypeChanged();
+}
+
+function projectRequestTypeChanged() {
+  const dept = document.getElementById("prType")?.selectedOptions[0]?.dataset.dept;
+  if (dept) document.getElementById("prDept").value = dept;
+  loadProjectRequestAssignees();
+}
+
+function toggleProjectRequestAssignee() {
+  const scope = document.querySelector('input[name="prScope"]:checked')?.value || "department";
+  const wrap = document.getElementById("prAssigneeWrap");
+  if (!wrap) return;
+  wrap.style.display = scope === "person" ? "" : "none";
+  if (scope === "person") loadProjectRequestAssignees();
+}
+
+async function loadProjectRequestAssignees() {
+  const select = document.getElementById("prAssignee");
+  const deptEl = document.getElementById("prDept");
+  if (!select || !deptEl) return;
+  if (document.querySelector('input[name="prScope"]:checked')?.value !== "person") return;
+  const users = await api(`/api/users/department/${deptEl.value}`);
+  select.innerHTML = users.length
+    ? `<option value="">Выберите сотрудника</option>${users.map(u => `<option value="${u.id}">${esc(u.display_name)}</option>`).join("")}`
+    : `<option value="">Нет сотрудников</option>`;
+}
+
+async function saveProjectRequest(projectId, submit) {
+  const scope = document.querySelector('input[name="prScope"]:checked')?.value || "department";
+  const assigneeId = document.getElementById("prAssignee")?.value || null;
+  if (submit && scope === "person" && !assigneeId) return toast("Выберите исполнителя", "error");
+  const dueRaw = document.getElementById("prDue").value;
+  const body = {
+    type_id: document.getElementById("prType").value,
+    target_department_id: document.getElementById("prDept").value,
+    title: document.getElementById("prTitle").value.trim(),
+    description: document.getElementById("prDesc").value.trim(),
+    priority: document.getElementById("prPriority").value,
+    assignment_scope: scope,
+    assignee_id: scope === "person" ? assigneeId : null,
+    submit,
+  };
+  if (!body.title) return toast("Укажите заголовок", "error");
+  if (dueRaw) body.due_at = fromDateTimeLocal(dueRaw);
+  const r = await api(`/api/projects/${projectId}/requests`, { method: "POST", body: JSON.stringify(body) });
+  closeModal();
+  toast(submit ? "Заявка отправлена" : "Черновик сохранён", "success");
+  sessionStorage.setItem("projectTab", "requests");
+  if (submit && r.number) navigate(`#request/${r.number}`);
+  else renderRoute();
+}
+
+async function renderProjectTeam(projectId, el) {
+  const project = window._currentProject;
+  const [members, departments] = await Promise.all([
+    api(`/api/projects/${projectId}/members`),
+    api(`/api/projects/${projectId}/departments`),
+  ]);
+  if (!state.users.length) state.users = await api("/api/users");
+  if (!state.departments.length) state.departments = await api("/api/departments");
+  el.innerHTML = `
+    <div class="project-team-grid">
+      <section>
+        <div class="toolbar"><h3>Участники</h3>${project.can_manage_members ? `<button type="button" class="btn btn-primary btn-sm" onclick="openProjectMemberModal('${projectId}')">+ Участник</button>` : ""}</div>
+        <div class="table-wrap"><table class="table"><thead><tr><th>Сотрудник</th><th>Роль</th><th>Загрузка</th><th></th></tr></thead>
+          <tbody>${members.map(m => `<tr><td>${esc(m.user?.display_name || "")}</td><td>${esc(m.role)}</td><td>${m.workload_percent != null ? `${m.workload_percent}%` : "—"}</td>
+            <td>${project.can_manage_members && m.role !== "owner" ? `<button type="button" class="btn btn-secondary btn-sm" onclick="removeProjectMember('${projectId}','${m.id}')">Удалить</button>` : ""}</td></tr>`).join("")}</tbody>
+        </table></div>
+      </section>
+      <section>
+        <div class="toolbar"><h3>Подключённые отделы</h3>${project.can_manage && project.type !== "department" ? `<button type="button" class="btn btn-primary btn-sm" onclick="openProjectDeptModal('${projectId}')">+ Отдел</button>` : ""}</div>
+        <div class="table-wrap"><table class="table"><thead><tr><th>Отдел</th><th>Роль</th><th>Координатор</th><th></th></tr></thead>
+          <tbody>${departments.map(d => `<tr><td>${esc(d.department?.name || "")}</td><td>${esc(d.role)}</td><td>${esc(d.coordinator?.display_name || "—")}</td>
+            <td>${project.can_manage && d.role !== "owner" ? `<button type="button" class="btn btn-secondary btn-sm" onclick="removeProjectDept('${projectId}','${d.id}')">Удалить</button>` : ""}</td></tr>`).join("")}</tbody>
+        </table></div>
+      </section>
+    </div>`;
+}
+
+async function openProjectMemberModal(projectId) {
+  if (!state.users.length) state.users = await api("/api/users");
+  openModal(
+    "Добавить участника",
+    `<div class="form-stack">
+      <label class="field"><span>Сотрудник</span><select id="projectMemberUser" class="select">${state.users.map(u => `<option value="${u.id}">${esc(u.display_name)} (${esc(u.login)})</option>`).join("")}</select></label>
+      <label class="field"><span>Роль</span><select id="projectMemberRole" class="select"><option value="member">Участник</option><option value="manager">Менеджер</option><option value="viewer">Наблюдатель</option></select></label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" onclick="saveProjectMember('${projectId}')">Добавить</button>`
+  );
+}
+
+async function saveProjectMember(projectId) {
+  await api(`/api/projects/${projectId}/members`, {
+    method: "POST",
+    body: JSON.stringify({
+      user_id: document.getElementById("projectMemberUser").value,
+      role: document.getElementById("projectMemberRole").value,
+    }),
+  });
+  closeModal();
+  sessionStorage.setItem("projectTab", "team");
+  renderRoute();
+}
+
+async function removeProjectMember(projectId, memberId) {
+  if (!await confirmModal("Удалить участника из проекта?", "Удаление", true)) return;
+  await api(`/api/projects/${projectId}/members/${memberId}`, { method: "DELETE" });
+  renderRoute();
+}
+
+async function openProjectDeptModal(projectId) {
+  if (!state.departments.length) state.departments = await api("/api/departments");
+  if (!state.users.length) state.users = await api("/api/users");
+  openModal(
+    "Подключить отдел",
+    `<div class="form-stack">
+      <label class="field"><span>Отдел</span><select id="projectDeptId" class="select">${state.departments.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join("")}</select></label>
+      <label class="field"><span>Координатор</span><select id="projectDeptCoord" class="select"><option value="">Не назначен</option>${state.users.map(u => `<option value="${u.id}">${esc(u.display_name)}</option>`).join("")}</select></label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" onclick="saveProjectDept('${projectId}')">Подключить</button>`
+  );
+}
+
+async function saveProjectDept(projectId) {
+  await api(`/api/projects/${projectId}/departments`, {
+    method: "POST",
+    body: JSON.stringify({
+      department_id: document.getElementById("projectDeptId").value,
+      coordinator_user_id: document.getElementById("projectDeptCoord").value || null,
+    }),
+  });
+  closeModal();
+  sessionStorage.setItem("projectTab", "team");
+  renderRoute();
+}
+
+async function removeProjectDept(projectId, linkId) {
+  if (!await confirmModal("Отключить отдел от проекта?", "Удаление", true)) return;
+  await api(`/api/projects/${projectId}/departments/${linkId}`, { method: "DELETE" });
+  renderRoute();
+}
+
+function openProjectStatusModal(projectId) {
+  const project = window._currentProject;
+  openModal(
+    "Сменить статус",
+    `<div class="form-stack">
+      <label class="field"><span>Статус</span>
+        <select id="projectStatusValue" class="select">${Object.entries(PROJECT_STATUS_LABELS).map(([k, v]) => `<option value="${k}"${project.status === k ? " selected" : ""}>${v}</option>`).join("")}</select>
+      </label>
+      <label class="field"><span>Комментарий</span><textarea id="projectStatusComment" class="textarea" rows="3"></textarea></label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" onclick="saveProjectStatus('${projectId}')">Сохранить</button>`
+  );
+}
+
+async function saveProjectStatus(projectId) {
+  await api(`/api/projects/${projectId}`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      status: document.getElementById("projectStatusValue").value,
+      status_comment: document.getElementById("projectStatusComment").value.trim() || null,
+    }),
+  });
+  closeModal();
+  renderRoute();
+}
+
 function notifTargetHash(n) {
   if (n.entity_type === "request" && n.entity_id) return `#request/${n.entity_id}`;
   if (n.entity_type === "planner_task" && n.entity_id) return `#planner`;
+  if (n.entity_type === "project" && n.entity_id) return `#project/${n.entity_id}`;
   return null;
 }
 
@@ -3100,6 +3975,7 @@ async function openNotification(id) {
   const hash = n ? notifTargetHash(n) : null;
   if (hash) {
     if (n?.entity_type === "planner_task" && n.entity_id) sessionStorage.setItem("plannerOpenTask", n.entity_id);
+    if (n?.entity_type === "project" && n.entity_id) sessionStorage.setItem("projectTab", "overview");
     navigate(hash);
   }
   else { await loadNotifications(); loadNotificationsList(); }
@@ -3272,6 +4148,7 @@ async function renderRoute() {
     return renderInbox();
   }
   if (hash.startsWith("#request/")) return renderRequest(hash.slice(9));
+  if (hash.startsWith("#project/")) return renderProject(hash.slice(9));
   if (hash.startsWith("#kpi/")) return renderKpiEmployee(hash.slice(5));
   switch (hash) {
     case "#inbox": return renderInbox();
@@ -3285,6 +4162,7 @@ async function renderRoute() {
     case "#chat": return renderChat();
     case "#notifications": return renderNotifications();
     case "#planner": return renderPlanner();
+    case "#projects": return renderProjects();
     case "#profile": return renderProfile();
     case "#admin-users": return renderAdminUsers();
     case "#admin-departments": return renderAdminDepartments();

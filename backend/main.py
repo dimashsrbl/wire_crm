@@ -24,6 +24,7 @@ from backend.routers import (
     notifications,
     planner,
     profile,
+    projects,
     reports,
     request_types,
     requests,
@@ -56,6 +57,7 @@ app.include_router(kpi.router)
 app.include_router(chat.router)
 app.include_router(notifications.router)
 app.include_router(planner.router)
+app.include_router(projects.router)
 app.include_router(profile.router)
 app.include_router(reports.router)
 app.include_router(audit.router)

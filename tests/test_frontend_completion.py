@@ -53,3 +53,18 @@ def test_planner_v2_surfaces_are_wired() -> None:
     assert "plannerOpenTask" in APP
     assert "cal-chip-planner" in APP
     assert "prompt(" not in APP
+
+
+def test_projects_module_surfaces_are_wired() -> None:
+    assert "#projects" in APP
+    assert "/api/projects/summary" in APP
+    assert "renderProjects" in APP
+    assert "renderProject(" in APP
+    assert "project-kanban" in APP
+    assert 'entity_type === "project"' in APP
+    assert "openProjectRequestModal" in APP
+    assert "openProjectPhasePanel" in APP
+    assert "openProjectTaskPanel" in APP
+    assert "PROJECT_PHASE_STATUS_LABELS" in APP
+    assert "renderProjectFeed" in APP
+    assert "/api/projects/${projectId}/feed" in APP

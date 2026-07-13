@@ -124,6 +124,8 @@ def create_request(body: RequestCreate, request: Request, db: Session = Depends(
             "submit": body.submit,
             "assignment_scope": body.assignment_scope,
             "assignee_id": body.assignee_id,
+            "project_id": body.project_id,
+            "project_task_id": body.project_task_id,
         },
         request,
     )

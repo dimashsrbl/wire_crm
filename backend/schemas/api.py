@@ -173,6 +173,8 @@ class RequestCreate(BaseModel):
     linked_doc_title: str | None = Field(default=None, max_length=512)
     checklist: list[ChecklistItemIn] = Field(default_factory=list, max_length=200)
     submit: bool = False
+    project_id: UUID | None = None
+    project_task_id: UUID | None = None
 
 
 class RequestUpdate(BaseModel):
@@ -340,3 +342,134 @@ class ChecklistItemUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=512)
     is_done: bool | None = None
     sort_order: int | None = Field(default=None, ge=-100_000, le=100_000)
+
+
+class ProjectCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=512)
+    description: str = Field(default="", max_length=50_000)
+    type: Literal["department", "cross_department", "company", "product"] = "department"
+    visibility: Literal["department", "cross_department", "company"] | None = None
+    priority: Literal["low", "normal", "high", "critical"] = "normal"
+    owner_department_id: UUID | None = None
+    owner_user_id: UUID | None = None
+    product_code: str | None = Field(default=None, max_length=64)
+    start_at: datetime | None = None
+    due_at: datetime | None = None
+    color: Literal["blue", "green", "amber", "rose", "slate"] = "blue"
+    icon: str | None = Field(default=None, max_length=32)
+    template_code: str | None = Field(default=None, max_length=64)
+    settings: dict[str, Any] | None = None
+
+
+class ProjectUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=512)
+    description: str | None = Field(default=None, max_length=50_000)
+    status: Literal["draft", "planning", "active", "on_hold", "completed", "cancelled", "archived"] | None = None
+    status_comment: str | None = Field(default=None, max_length=2000)
+    priority: Literal["low", "normal", "high", "critical"] | None = None
+    product_code: str | None = Field(default=None, max_length=64)
+    start_at: datetime | None = None
+    due_at: datetime | None = None
+    color: Literal["blue", "green", "amber", "rose", "slate"] | None = None
+    icon: str | None = Field(default=None, max_length=32)
+    progress_percent: int | None = Field(default=None, ge=0, le=100)
+
+
+class ProjectMemberCreate(BaseModel):
+    user_id: UUID
+    role: Literal["owner", "manager", "member", "viewer"] = "member"
+    workload_percent: int | None = Field(default=None, ge=0, le=100)
+
+
+class ProjectMemberUpdate(BaseModel):
+    role: Literal["owner", "manager", "member", "viewer"] | None = None
+    workload_percent: int | None = Field(default=None, ge=0, le=100)
+
+
+class ProjectDepartmentCreate(BaseModel):
+    department_id: UUID
+    role: Literal["contributor", "observer"] = "contributor"
+    coordinator_user_id: UUID | None = None
+
+
+class ProjectPhaseCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=256)
+    description: str = Field(default="", max_length=20_000)
+    status: Literal["planned", "active", "done", "blocked"] = "planned"
+    sort_order: int = Field(default=0, ge=-100_000, le=100_000)
+    weight: int = Field(default=1, ge=1, le=100)
+    start_at: datetime | None = None
+    due_at: datetime | None = None
+    owner_user_id: UUID | None = None
+
+
+class ProjectPhaseUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=256)
+    description: str | None = Field(default=None, max_length=20_000)
+    status: Literal["planned", "active", "done", "blocked"] | None = None
+    sort_order: int | None = Field(default=None, ge=-100_000, le=100_000)
+    weight: int | None = Field(default=None, ge=1, le=100)
+    start_at: datetime | None = None
+    due_at: datetime | None = None
+    owner_user_id: UUID | None = None
+    blocked_reason: str | None = Field(default=None, max_length=5000)
+
+
+class ProjectPhaseReorderItem(BaseModel):
+    id: UUID
+    sort_order: int = Field(ge=-100_000, le=100_000)
+
+
+class ProjectPhaseReorder(BaseModel):
+    items: list[ProjectPhaseReorderItem] = Field(min_length=1, max_length=200)
+
+
+class ProjectTaskCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=512)
+    description: str = Field(default="", max_length=20_000)
+    status: Literal["backlog", "todo", "in_progress", "review", "done", "cancelled"] = "todo"
+    priority: Literal["low", "normal", "high", "critical"] = "normal"
+    phase_id: UUID | None = None
+    assignee_id: UUID | None = None
+    start_at: datetime | None = None
+    due_at: datetime | None = None
+    sort_order: int = Field(default=0, ge=-100_000, le=100_000)
+    checklist: list[dict[str, Any]] | None = None
+
+
+class ProjectTaskUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=512)
+    description: str | None = Field(default=None, max_length=20_000)
+    status: Literal["backlog", "todo", "in_progress", "review", "done", "cancelled"] | None = None
+    priority: Literal["low", "normal", "high", "critical"] | None = None
+    phase_id: UUID | None = None
+    assignee_id: UUID | None = None
+    start_at: datetime | None = None
+    due_at: datetime | None = None
+    sort_order: int | None = Field(default=None, ge=-100_000, le=100_000)
+    checklist: list[dict[str, Any]] | None = None
+    blocked_reason: str | None = Field(default=None, max_length=5000)
+
+
+class ProjectTaskMove(BaseModel):
+    status: Literal["backlog", "todo", "in_progress", "review", "done", "cancelled"]
+    sort_order: int | None = Field(default=None, ge=-100_000, le=100_000)
+
+
+class ProjectCommentCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=10_000)
+
+
+class ProjectLinkedRequestCreate(BaseModel):
+    type_id: UUID
+    title: str = Field(min_length=1, max_length=512)
+    description: str = Field(default="", max_length=50_000)
+    priority: Priority = Priority.NORMAL
+    target_department_id: UUID
+    assignment_scope: AssignmentScope = AssignmentScope.DEPARTMENT
+    assignee_id: UUID | None = None
+    due_at: datetime | None = None
+    form_data_json: dict = Field(default_factory=dict)
+    checklist: list[ChecklistItemIn] = Field(default_factory=list, max_length=200)
+    submit: bool = False
+    project_task_id: UUID | None = None
