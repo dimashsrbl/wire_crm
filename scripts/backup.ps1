@@ -7,6 +7,7 @@ param(
     [string]$DatabaseUser = "wiretech",
     [string]$AttachmentsPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "data\attachments"),
     [string]$AvatarsPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "data\avatars"),
+    [string]$ApprovalsPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "data\approvals"),
     [string]$BackupRoot = (Join-Path (Split-Path -Parent $PSScriptRoot) "backups"),
     [ValidateRange(1, 3650)]
     [int]$RetentionDays = 30
@@ -16,8 +17,10 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $pgDump = Join-Path $PgBin "pg_dump.exe"
 if (-not (Test-Path -LiteralPath $pgDump -PathType Leaf)) { throw "pg_dump.exe не найден: $pgDump" }
-foreach ($path in @($AttachmentsPath, $AvatarsPath)) {
-    if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "Каталог данных не найден: $path" }
+foreach ($path in @($AttachmentsPath, $AvatarsPath, $ApprovalsPath)) {
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $path | Out-Null
+    }
 }
 
 $BackupRoot = [IO.Path]::GetFullPath($BackupRoot)
@@ -36,13 +39,18 @@ try {
 
     Compress-Archive -LiteralPath $AttachmentsPath -DestinationPath (Join-Path $staging "attachments.zip") -CompressionLevel Optimal
     Compress-Archive -LiteralPath $AvatarsPath -DestinationPath (Join-Path $staging "avatars.zip") -CompressionLevel Optimal
+    Compress-Archive -LiteralPath $ApprovalsPath -DestinationPath (Join-Path $staging "approvals.zip") -CompressionLevel Optimal
 
-    $files = @("database.dump", "attachments.zip", "avatars.zip")
+    $files = @("database.dump", "attachments.zip", "avatars.zip", "approvals.zip")
     $metadata = [ordered]@{
-        schemaVersion = 1
+        schemaVersion = 2
         createdAtUtc = (Get-Date).ToUniversalTime().ToString("o")
         database = @{ host = $DatabaseHost; port = $DatabasePort; name = $DatabaseName; user = $DatabaseUser; format = "pg_dump-Fc" }
-        source = @{ attachments = [IO.Path]::GetFullPath($AttachmentsPath); avatars = [IO.Path]::GetFullPath($AvatarsPath) }
+        source = @{
+            attachments = [IO.Path]::GetFullPath($AttachmentsPath)
+            avatars = [IO.Path]::GetFullPath($AvatarsPath)
+            approvals = [IO.Path]::GetFullPath($ApprovalsPath)
+        }
         pgDumpVersion = (& $pgDump --version)
         files = @{}
     }

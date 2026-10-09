@@ -59,12 +59,12 @@ def run_planner_reminder_job() -> None:
                 "planner_reminders_finished",
                 extra={"event": "planner.reminders.finish", "sent": sent},
             )
-            write_scheduler_status("ok", mode="planner_reminders", sent=sent)
+            write_scheduler_status("ok", job="planner_reminders", mode="planner_reminders", sent=sent)
         finally:
             db.close()
     except Exception:
         logger.exception("planner_reminders_failed", extra={"event": "planner.reminders.error"})
-        write_scheduler_status("error", mode="planner_reminders")
+        write_scheduler_status("error", job="planner_reminders", mode="planner_reminders")
         raise
     finally:
         elapsed = (_now() - started).total_seconds() * 1000

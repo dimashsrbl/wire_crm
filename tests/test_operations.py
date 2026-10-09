@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -52,13 +53,20 @@ def test_scheduler_heartbeat_creates_status_parent(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr(
         health_module,
         "get_settings",
-        lambda: SimpleNamespace(scheduler_status_path=path),
+        lambda: SimpleNamespace(scheduler_status_path=path, wiretech_scheduler_stale_minutes=30),
     )
     health_module.write_scheduler_status(
-        "ok", last_finished_at="2026-07-13T10:00:00+00:00"
+        "ok", job="sla", last_finished_at=datetime.now(timezone.utc).isoformat()
+    )
+    health_module.write_scheduler_status(
+        "ok", job="planner_reminders", last_finished_at=datetime.now(timezone.utc).isoformat()
     )
     assert path.is_file()
-    assert '"state": "ok"' in path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    assert '"sla"' in text
+    assert '"planner_reminders"' in text
+    status = health_module.read_scheduler_status()
+    assert status["healthy"] is True
 
 
 def test_request_logging_sets_request_id_and_structured_fields(caplog) -> None:
@@ -104,4 +112,6 @@ def test_windows_scripts_keep_passwords_out_of_arguments() -> None:
     assert "Set-Content -Path $pgHba" not in setup
     assert "--no-password" in backup
     assert "--no-password" in restore
+    assert "approvals.zip" in backup
     assert "ConfirmRestore" in restore
+    assert "approvals.zip" in restore

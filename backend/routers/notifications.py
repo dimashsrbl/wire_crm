@@ -20,6 +20,10 @@ router = APIRouter(prefix="/api/notifications", tags=["notifications"])
 @router.get("/summary")
 def get_summary(request: Request, db: Session = Depends(get_db)):
     user = require_user(request)
+    if user.get("role") == "admin":
+        from backend.services import pr_change_request_service as crs
+
+        crs.ensure_pending_change_notifications(db)
     return notifications_summary(db, uuid.UUID(user["id"]))
 
 
@@ -32,6 +36,10 @@ def get_notifications(
     offset: int = Query(default=0, ge=0),
 ):
     user = require_user(request)
+    if user.get("role") == "admin":
+        from backend.services import pr_change_request_service as crs
+
+        crs.ensure_pending_change_notifications(db)
     return list_notifications(
         db, uuid.UUID(user["id"]), unread_only=unread_only, limit=limit, offset=offset
     )

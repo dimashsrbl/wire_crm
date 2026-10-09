@@ -11,7 +11,9 @@ from backend.models import orm  # noqa: F401
 
 config = context.config
 if config.config_file_name:
-    fileConfig(config.config_file_name)
+    # disable_existing_loggers=True (default) can deadlock when the app
+    # already configured logging (NSSM / uvicorn startup).
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 config.set_main_option("sqlalchemy.url", get_settings().wiretech_database_url.replace("%", "%%"))
 target_metadata = Base.metadata
 

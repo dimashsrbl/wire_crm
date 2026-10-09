@@ -35,6 +35,7 @@ class Priority(str, Enum):
     NORMAL = "normal"
     HIGH = "high"
     URGENT = "urgent"
+    CRITICAL = "critical"
 
 
 class AssignmentScope(str, Enum):
@@ -47,6 +48,10 @@ class StageStatus(str, Enum):
     ACTIVE = "active"
     WAITING = "waiting"
     DONE = "done"
+
+
+class LoginLockoutClear(BaseModel):
+    login: str | None = Field(default=None, max_length=128)
 
 
 class LoginRequest(BaseModel):
@@ -63,9 +68,13 @@ class LoginRequest(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
+    first_name: str | None = Field(default=None, min_length=1, max_length=64)
+    last_name: str | None = Field(default=None, min_length=1, max_length=64)
     display_name: str | None = Field(default=None, min_length=1, max_length=128)
     job_title: str | None = Field(default=None, max_length=128)
     bio: str | None = Field(default=None, max_length=2000)
+    email: str | None = Field(default=None, max_length=256)
+    email_notifications: bool | None = None
 
 
 class ProfilePasswordChange(BaseModel):
@@ -81,9 +90,15 @@ class ProfilePasswordChange(BaseModel):
 class UserCreate(BaseModel):
     login: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=8, max_length=128)
+    first_name: str = Field(min_length=1, max_length=64)
+    last_name: str = Field(min_length=1, max_length=64)
     display_name: str | None = Field(default=None, max_length=128)
     role: Role = Role.EMPLOYEE
     department_id: UUID | None = None
+    position_id: UUID | None = None
+    job_title: str | None = Field(default=None, max_length=128)
+    email: str | None = Field(default=None, max_length=256)
+    email_notifications: bool = True
 
     @field_validator("password")
     @classmethod
@@ -92,16 +107,26 @@ class UserCreate(BaseModel):
 
 
 class UserUpdate(BaseModel):
+    first_name: str | None = Field(default=None, min_length=1, max_length=64)
+    last_name: str | None = Field(default=None, min_length=1, max_length=64)
     display_name: str | None = Field(default=None, min_length=1, max_length=128)
+    job_title: str | None = Field(default=None, max_length=128)
     role: Role | None = None
     department_id: UUID | None = None
+    position_id: UUID | None = None
     password: str | None = Field(default=None, min_length=8, max_length=128)
     is_active: bool | None = None
+    email: str | None = Field(default=None, max_length=256)
+    email_notifications: bool | None = None
 
     @field_validator("password")
     @classmethod
     def validate_password(cls, value: str | None) -> str | None:
         return validate_new_password(value) if value is not None else None
+
+
+class MailTestRequest(BaseModel):
+    to: str | None = Field(default=None, max_length=256)
 
 
 class UserOut(BaseModel):
@@ -136,6 +161,88 @@ class DepartmentUpdate(BaseModel):
     code: str | None = Field(default=None, min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
     name: str | None = Field(default=None, min_length=1, max_length=128)
     head_id: UUID | None = None
+
+
+class PartnerCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=256)
+    description: str | None = Field(default=None, max_length=10_000)
+    phone: str | None = Field(default=None, max_length=128)
+    email: str | None = Field(default=None, max_length=256)
+    website: str | None = Field(default=None, max_length=512)
+    address: str | None = Field(default=None, max_length=4000)
+    bin_code: str | None = Field(default=None, max_length=32)
+    bank_name: str | None = Field(default=None, max_length=256)
+    iik: str | None = Field(default=None, max_length=64)
+    bik: str | None = Field(default=None, max_length=32)
+    notes: str | None = Field(default=None, max_length=10_000)
+    is_active: bool = True
+
+
+class PartnerUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=256)
+    description: str | None = Field(default=None, max_length=10_000)
+    phone: str | None = Field(default=None, max_length=128)
+    email: str | None = Field(default=None, max_length=256)
+    website: str | None = Field(default=None, max_length=512)
+    address: str | None = Field(default=None, max_length=4000)
+    bin_code: str | None = Field(default=None, max_length=32)
+    bank_name: str | None = Field(default=None, max_length=256)
+    iik: str | None = Field(default=None, max_length=64)
+    bik: str | None = Field(default=None, max_length=32)
+    notes: str | None = Field(default=None, max_length=10_000)
+    is_active: bool | None = None
+
+
+class PartnerContactCreate(BaseModel):
+    full_name: str = Field(min_length=1, max_length=256)
+    job_title: str | None = Field(default=None, max_length=128)
+    phone: str | None = Field(default=None, max_length=128)
+    email: str | None = Field(default=None, max_length=256)
+    note: str | None = Field(default=None, max_length=4000)
+    is_primary: bool = False
+    sort_order: int = Field(default=0, ge=0, le=10000)
+
+
+class PartnerContactUpdate(BaseModel):
+    full_name: str | None = Field(default=None, min_length=1, max_length=256)
+    job_title: str | None = Field(default=None, max_length=128)
+    phone: str | None = Field(default=None, max_length=128)
+    email: str | None = Field(default=None, max_length=256)
+    note: str | None = Field(default=None, max_length=4000)
+    is_primary: bool | None = None
+    sort_order: int | None = Field(default=None, ge=0, le=10000)
+
+
+class PartnerContractCreate(BaseModel):
+    number: str = Field(default="", max_length=128)
+    title: str | None = Field(default=None, max_length=256)
+    signed_at: datetime | None = None
+    valid_until: datetime | None = None
+    status: str = Field(default="draft", max_length=32)
+    notes: str | None = Field(default=None, max_length=10_000)
+
+
+class PartnerContractUpdate(BaseModel):
+    number: str | None = Field(default=None, max_length=128)
+    title: str | None = Field(default=None, max_length=256)
+    signed_at: datetime | None = None
+    valid_until: datetime | None = None
+    status: str | None = Field(default=None, max_length=32)
+    notes: str | None = Field(default=None, max_length=10_000)
+
+
+class StaffPositionCreate(BaseModel):
+    department_id: UUID
+    title: str = Field(min_length=1, max_length=128)
+    is_active: bool = True
+    sort_order: int = Field(default=0, ge=0, le=10000)
+
+
+class StaffPositionUpdate(BaseModel):
+    department_id: UUID | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=128)
+    is_active: bool | None = None
+    sort_order: int | None = Field(default=None, ge=0, le=10000)
 
 
 class RequestTypeCreate(BaseModel):
@@ -229,7 +336,7 @@ class SlaRuleUpdate(BaseModel):
 
 
 class ChatMessageCreate(BaseModel):
-    body: str = Field(min_length=1, max_length=10_000)
+    body: str = Field(default="", max_length=10_000)
 
 
 class DmCreate(BaseModel):
@@ -239,6 +346,30 @@ class DmCreate(BaseModel):
 class AiAskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=10_000)
     request_id: str | None = Field(default=None, max_length=64)
+
+
+class DimashChatCreate(BaseModel):
+    title: str = Field(default="Виртуальный Димаш", max_length=128)
+
+
+class DimashChatMessageCreate(BaseModel):
+    content: str = Field(min_length=1, max_length=10_000)
+
+
+class DimashCadGenerate(BaseModel):
+    query: str = Field(min_length=3, max_length=4000)
+    chat_id: str | None = Field(default=None, max_length=64)
+
+
+class DimashAskPage(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+    page: str = Field(default="", max_length=256)
+    page_title: str | None = Field(default=None, max_length=256)
+    context: dict[str, Any] | None = None
+
+
+class DimashAskCrm(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
 
 
 class NotificationOut(BaseModel):
@@ -265,6 +396,8 @@ class PersonalTaskCreate(BaseModel):
     parent_id: UUID | None = None
     color: Literal["blue", "green", "amber", "rose", "slate"] = "blue"
     sort_order: int = Field(default=0, ge=-100_000, le=100_000)
+    visibility: Literal["private", "shared"] = "private"
+    shared_user_ids: list[UUID] = Field(default_factory=list)
 
 
 class PersonalTaskUpdate(BaseModel):
@@ -280,6 +413,15 @@ class PersonalTaskUpdate(BaseModel):
     category_id: UUID | None = None
     color: Literal["blue", "green", "amber", "rose", "slate"] | None = None
     sort_order: int | None = Field(default=None, ge=-100_000, le=100_000)
+    visibility: Literal["private", "shared"] | None = None
+    shared_user_ids: list[UUID] | None = None
+
+
+class ConferenceBookingCreate(BaseModel):
+    day: str = Field(min_length=10, max_length=10)
+    start_time: str = Field(min_length=4, max_length=5)
+    end_time: str = Field(min_length=4, max_length=5)
+    title: str = Field(default="", max_length=256)
 
 
 class PersonalTaskCategoryCreate(BaseModel):
@@ -456,6 +598,61 @@ class ProjectTaskMove(BaseModel):
     sort_order: int | None = Field(default=None, ge=-100_000, le=100_000)
 
 
+class ProjectChecklistItemCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=512)
+    description: str = Field(default="", max_length=20_000)
+    parent_id: UUID | None = None
+    assignee_id: UUID | None = None
+    block_id: UUID | None = None
+
+
+class ProjectChecklistItemUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=512)
+    description: str | None = Field(default=None, max_length=20_000)
+    parent_id: UUID | None = None
+    assignee_id: UUID | None = None
+    block_id: UUID | None = None
+    sort_order: int | None = Field(default=None, ge=-100_000, le=100_000)
+    is_done: bool | None = None
+
+
+class PlanBlockCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=256)
+    description: str = Field(default="", max_length=20_000)
+    color: str | None = Field(default=None, max_length=32)
+
+
+class PlanBlockUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=256)
+    description: str | None = Field(default=None, max_length=20_000)
+    color: str | None = Field(default=None, max_length=32)
+    sort_order: int | None = Field(default=None, ge=-100_000, le=100_000)
+
+
+class RequestTreeChecklistItemCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=512)
+    description: str = Field(default="", max_length=20_000)
+    parent_id: UUID | None = None
+    assignee_id: UUID | None = None
+
+
+class RequestTreeChecklistItemUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=512)
+    description: str | None = Field(default=None, max_length=20_000)
+    parent_id: UUID | None = None
+    assignee_id: UUID | None = None
+    sort_order: int | None = Field(default=None, ge=-100_000, le=100_000)
+    is_done: bool | None = None
+
+
+class RequestTreeChecklistCommentCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=5000)
+
+
+class ProjectChecklistCommentCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=5000)
+
+
 class ProjectCommentCreate(BaseModel):
     body: str = Field(min_length=1, max_length=10_000)
 
@@ -473,3 +670,142 @@ class ProjectLinkedRequestCreate(BaseModel):
     checklist: list[ChecklistItemIn] = Field(default_factory=list, max_length=200)
     submit: bool = False
     project_task_id: UUID | None = None
+
+
+class PurchaseRequisitionLineIn(BaseModel):
+    item_name: str = Field(min_length=1, max_length=512)
+    specification: str = Field(default="", max_length=10_000)
+    unit: str = Field(default="", max_length=64)
+    quantity: str = Field(default="", max_length=64)
+    price_from: str = Field(default="", max_length=64)
+    price_to: str = Field(default="", max_length=64)
+    product_url: str = Field(default="", max_length=1024)
+
+
+class PrCustomApproverIn(BaseModel):
+    user_id: UUID
+    job_title: str = Field(default="", max_length=256)
+    display_name: str = Field(default="", max_length=256)
+
+
+class PrApprovalCustomizationIn(BaseModel):
+    removed_step_keys: list[str] = Field(default_factory=list, max_length=20)
+    custom_approvers: list[PrCustomApproverIn] = Field(default_factory=list, max_length=10)
+
+
+class PurchaseRequisitionCreate(BaseModel):
+    direct_manager_id: UUID | None = None
+    request_reason: str = Field(default="", max_length=2000)
+    priority: Literal[1, 2, 3] = 2
+    register_comment: str = Field(default="", max_length=5000)
+    cost_code: str = Field(min_length=1, max_length=64)
+    due_date: datetime | None = None
+    lines: list[PurchaseRequisitionLineIn] = Field(min_length=1, max_length=500)
+    approval_customization: PrApprovalCustomizationIn | None = None
+
+
+class PurchaseRequisitionUpdate(BaseModel):
+    direct_manager_id: UUID | None = None
+    request_reason: str | None = Field(default=None, max_length=2000)
+    priority: Literal[1, 2, 3] | None = None
+    register_comment: str | None = Field(default=None, max_length=5000)
+    cost_code: str | None = Field(default=None, max_length=64)
+    due_date: datetime | None = None
+    lines: list[PurchaseRequisitionLineIn] | None = None
+    approval_customization: PrApprovalCustomizationIn | None = None
+
+
+class PurchaseRequisitionRequestNoUpdate(BaseModel):
+    request_no: str = Field(min_length=1, max_length=64)
+
+
+class PrCostCodeCreate(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    title: str = Field(default="", max_length=256)
+    description: str = Field(default="", max_length=10_000)
+    is_active: bool = True
+    sort_order: int | None = None
+
+
+class PrCostCodeUpdate(BaseModel):
+    title: str | None = Field(default=None, max_length=256)
+    description: str | None = Field(default=None, max_length=10_000)
+    is_active: bool | None = None
+    sort_order: int | None = None
+
+
+class PrRegisterUpdate(BaseModel):
+    number: str | None = Field(default=None, max_length=64)
+    cost_code: str | None = Field(default=None, max_length=64)
+    description: str | None = Field(default=None, max_length=2000)
+    comment: str | None = Field(default=None, max_length=5000)
+    applicant: str | None = Field(default=None, max_length=256)
+    executor: str | None = Field(default=None, max_length=256)
+    status: Literal["draft", "in_approval", "approved", "revision", "rejected", "closed"] | None = None
+
+
+class PurchaseRequisitionQuantityIn(BaseModel):
+    line_id: UUID
+    quantity: str = Field(default="", max_length=64)
+
+
+class PurchaseRequisitionQuantitiesUpdate(BaseModel):
+    items: list[PurchaseRequisitionQuantityIn] = Field(min_length=1, max_length=500)
+
+
+class JobPositionUpdate(BaseModel):
+    title: str | None = Field(default=None, max_length=256)
+    default_user_id: UUID | None = None
+    is_active: bool | None = None
+    sort_order: int | None = None
+
+
+class ApprovalRouteStepUpdate(BaseModel):
+    id: UUID
+    title: str | None = Field(default=None, max_length=256)
+    sort_order: int | None = None
+    parallel_group: int | None = None
+    assignee_mode: str | None = None
+    position_id: UUID | None = None
+    excel_name_cell: str | None = Field(default=None, max_length=16)
+    excel_date_cell: str | None = Field(default=None, max_length=16)
+    excel_decision_cell: str | None = Field(default=None, max_length=16)
+    requires_stamp: bool | None = None
+    requires_attachment: bool | None = None
+    is_active: bool | None = None
+
+
+class ApprovalRouteStepsUpdate(BaseModel):
+    steps: list[ApprovalRouteStepUpdate] = Field(min_length=1, max_length=50)
+
+
+class PurchaseRequisitionLineReviewIn(BaseModel):
+    line_id: UUID
+    decision: str | None = Field(default=None, max_length=16)
+    comment: str = Field(default="", max_length=2000)
+
+
+class PurchaseRequisitionLinePriceIn(BaseModel):
+    line_id: UUID
+    price_to: str = Field(default="", max_length=64)
+
+
+class ApprovalDecideIn(BaseModel):
+    decision: str = Field(min_length=1, max_length=16)
+    comment: str = Field(default="", max_length=2000)
+    next_assignee_id: UUID | None = None
+    urgency_days: int | None = None
+    line_reviews: list[PurchaseRequisitionLineReviewIn] | None = None
+    line_prices: list[PurchaseRequisitionLinePriceIn] | None = None
+    remove_line_ids: list[UUID] | None = None
+
+
+class ApprovalAssignIn(BaseModel):
+    assignee_id: UUID
+
+
+class AdminSignatureResetIn(BaseModel):
+    form_type: str = Field(min_length=2, max_length=8)
+    task_id: UUID | None = None
+    approval_id: UUID | None = None
+    comment: str = Field(default="", max_length=2000)

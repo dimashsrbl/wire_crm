@@ -88,6 +88,25 @@ def test_request_lifecycle_and_checklist_http_contracts(monkeypatch) -> None:
     assert watcher_payloads == [watcher_id]
 
 
+def test_admin_can_delete_request_http_contract(monkeypatch) -> None:
+    req = _request_stub()
+    deleted: list[str] = []
+    monkeypatch.setattr(requests_router, "require_admin", lambda _request: {"id": str(uuid4()), "role": "admin"})
+    monkeypatch.setattr(requests_router, "_get_request", lambda _db, _ref: req)
+    monkeypatch.setattr(
+        requests_router.rs,
+        "delete_request",
+        lambda _db, _user, item, _request: deleted.append(item.number),
+    )
+    app = FastAPI()
+    app.include_router(requests_router.router)
+    app.dependency_overrides[get_db] = lambda: object()
+    client = TestClient(app)
+
+    assert client.delete(f"/api/requests/{req.number}").status_code == 200
+    assert deleted == [req.number]
+
+
 def test_attachment_acl_covers_participants_watcher_and_outsider() -> None:
     initiator, assignee, watcher, outsider = uuid4(), uuid4(), uuid4(), uuid4()
     department = uuid4()
@@ -108,7 +127,19 @@ def test_attachment_acl_covers_participants_watcher_and_outsider() -> None:
     for user_id in (initiator, assignee, watcher):
         db.current = user_id
         assert can_view_request(db, {"id": str(user_id), "role": "employee"}, req)
+    # Сотрудник целевого отдела видит заявку даже при assignment_scope=person
     db.current = outsider
+    assert can_view_request(
+        db,
+        {"id": str(outsider), "role": "employee", "department_id": str(department)},
+        req,
+    )
+    # Чужой отдел — нет доступа
+    assert not can_view_request(
+        db,
+        {"id": str(outsider), "role": "employee", "department_id": str(uuid4())},
+        req,
+    )
     assert not can_view_request(db, {"id": str(outsider), "role": "employee"}, req)
 
 
@@ -168,25 +199,29 @@ def test_sla_notifications_are_idempotent(monkeypatch) -> None:
             return self.rows
 
     class Db:
-        scalar_calls = 0
-        scalars_calls = 0
-
         def get(self, *_args):
             return None
 
         def scalar(self, _query):
-            self.scalar_calls += 1
             return None
 
-        def scalars(self, _query):
-            self.scalars_calls += 1
-            return Result([manager] if self.scalars_calls == 2 else [req])
+        def scalars(self, query):
+            # Prefer returning managers for user lookups, requests for request lookups.
+            query_text = str(query)
+            if "users" in query_text.lower() or "User" in query_text:
+                return Result([manager])
+            return Result([req])
 
         def commit(self):
             return None
 
     notifications = []
     monkeypatch.setattr(sla_worker, "_now", lambda: now)
+    monkeypatch.setattr(
+        sla_worker,
+        "business_hours_between",
+        lambda start, end: max((end - start).total_seconds() / 3600, 0),
+    )
     monkeypatch.setattr(sla_worker, "notify", lambda *_args, **kwargs: notifications.append(kwargs))
     monkeypatch.setattr(sla_worker, "log_audit", lambda *_args, **_kwargs: None)
     db = Db()

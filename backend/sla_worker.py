@@ -13,6 +13,8 @@ from backend.config import get_settings
 from backend.health import write_scheduler_status
 from backend.logging_config import configure_logging
 from backend.models.orm import Request, SlaRule, User
+from backend.planner_reminder_worker import run_planner_reminder_job
+from backend.pr_reminder_worker import run_pr_reminder_job
 from backend.services.notification_service import notify
 from backend.services.sla_service import find_sla_rule
 from backend.sla_utils import add_business_hours, business_hours_between
@@ -165,11 +167,12 @@ def run_sla_job() -> None:
                 logger.warning("sla_lock_busy", extra={"event": "sla.skipped"})
                 return
         logger.info("sla_started", extra={"event": "sla.start"})
-        write_scheduler_status("running", last_started_at=started.isoformat(), error=None)
+        write_scheduler_status("running", job="sla", last_started_at=started.isoformat(), error=None)
         check_sla(db)
         finished = _now()
         write_scheduler_status(
             "ok",
+            job="sla",
             last_started_at=started.isoformat(),
             last_finished_at=finished.isoformat(),
             duration_ms=round((time.perf_counter() - started_perf) * 1000, 2),
@@ -186,6 +189,7 @@ def run_sla_job() -> None:
         db.rollback()
         write_scheduler_status(
             "error",
+            job="sla",
             last_started_at=started.isoformat(),
             last_finished_at=_now().isoformat(),
             duration_ms=round((time.perf_counter() - started_perf) * 1000, 2),
@@ -229,8 +233,28 @@ def main() -> None:
         max_instances=1,
         coalesce=True,
     )
+    scheduler.add_job(
+        run_planner_reminder_job,
+        "interval",
+        minutes=1,
+        id="planner_reminders",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        run_pr_reminder_job,
+        "interval",
+        minutes=60,
+        id="pr_reminders",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     try:
         run_sla_job()
+        run_planner_reminder_job()
+        run_pr_reminder_job()
         scheduler.start()
     finally:
         if lock_connection.dialect.name == "postgresql":

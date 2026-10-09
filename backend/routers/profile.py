@@ -36,9 +36,13 @@ def update_my_profile(body: ProfileUpdate, request: Request, db: Session = Depen
     user = ps.update_own_profile(
         db,
         user,
+        first_name=body.first_name,
+        last_name=body.last_name,
         display_name=body.display_name,
         job_title=body.job_title,
         bio=body.bio,
+        email=body.email if "email" in body.model_fields_set else None,
+        email_notifications=body.email_notifications if "email_notifications" in body.model_fields_set else None,
     )
     return user_to_dict(user)
 

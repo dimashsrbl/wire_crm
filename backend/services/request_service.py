@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, Request as HttpRequest, UploadFile
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.access import (
@@ -20,12 +21,15 @@ from backend.access import (
     require_request_access,
     user_in_department,
     validate_assignee_in_department,
+    validate_request_assignee,
 )
 from backend.audit import log_audit
 from backend.config import get_settings
 from backend.dynamic_forms import validate_form_data
 from backend.models.orm import (
+    ChatChannel,
     Department,
+    Notification,
     Request,
     RequestAttachment,
     RequestChecklistItem,
@@ -53,14 +57,20 @@ def _now() -> datetime:
 
 def next_request_number(db: Session) -> str:
     year = datetime.now().year
-    seq = db.get(RequestNumberSeq, year)
-    if not seq:
-        seq = RequestNumberSeq(year=year, last_number=0)
-        db.add(seq)
+    for _ in range(5):
+        seq = db.scalar(select(RequestNumberSeq).where(RequestNumberSeq.year == year).with_for_update())
+        if seq is None:
+            try:
+                with db.begin_nested():
+                    db.add(RequestNumberSeq(year=year, last_number=0))
+                    db.flush()
+            except Exception:
+                continue
+            continue
+        seq.last_number += 1
         db.flush()
-    seq.last_number += 1
-    db.flush()
-    return f"WT-{year}-{seq.last_number:04d}"
+        return f"WT-{year}-{seq.last_number:04d}"
+    raise HTTPException(status_code=500, detail="Не удалось выделить номер заявки")
 
 
 ACTION_FOR_TRANSITION: dict[tuple[str, str], str] = {
@@ -68,7 +78,7 @@ ACTION_FOR_TRANSITION: dict[tuple[str, str], str] = {
     ("draft", "assigned"): "submit",
     ("submitted", "accepted"): "accept",
     ("submitted", "rejected"): "reject",
-    ("submitted", "assigned"): "take",
+    ("submitted", "assigned"): "assign",
     ("accepted", "assigned"): "assign",
     ("accepted", "rejected"): "reject",
     ("assigned", "in_progress"): "start",
@@ -131,6 +141,7 @@ def request_to_dict(
         "number": req.number,
         "type_id": str(req.type_id),
         "type_name": rt.name if rt else None,
+        "type_code": rt.code if rt else None,
         "title": req.title,
         "description": req.description,
         "status": req.status,
@@ -182,6 +193,7 @@ def request_to_dict(
 
     if user is not None:
         data["allowed_actions"] = get_allowed_actions(db, user, req)
+        data["can_delete"] = user.get("role") == "admin"
 
     return data
 
@@ -237,9 +249,10 @@ def create_request(
 
     assignee_id = data.get("assignee_id")
     if assignment_scope == "person":
-        if not assignee_id:
+        if data.get("submit") and not assignee_id:
             raise HTTPException(status_code=400, detail="Укажите исполнителя")
-        validate_assignee_in_department(db, assignee_id, data["target_department_id"])
+        if assignee_id:
+            validate_request_assignee(db, assignee_id, data["target_department_id"], type_id=data["type_id"])
     else:
         assignee_id = None
 
@@ -381,7 +394,17 @@ def _on_submit(db: Session, req: Request, actor_id: uuid.UUID) -> None:
     if req.head_id:
         member_ids.append(req.head_id)
     create_request_channel(db, req.id, req.number, member_ids)
-    if req.head_id:
+    if req.head_id and req.assignment_scope == "department":
+        notify(
+            db,
+            user_id=req.head_id,
+            ntype="request.submitted_to_dept",
+            title=f"Назначьте исполнителя: {req.number}",
+            body=req.title,
+            entity_type="request",
+            entity_id=req.number,
+        )
+    elif req.head_id:
         notify(
             db,
             user_id=req.head_id,
@@ -390,14 +413,6 @@ def _on_submit(db: Session, req: Request, actor_id: uuid.UUID) -> None:
             body=req.title,
             entity_type="request",
             entity_id=req.number,
-        )
-    if req.assignment_scope == "department":
-        _notify_department(
-            db,
-            req,
-            ntype="request.submitted_to_dept",
-            title=f"Заявка для отдела: {req.number}",
-            body=req.title,
         )
 
 
@@ -415,10 +430,11 @@ def update_request(db: Session, user: dict[str, Any], req: Request, data: dict[s
             req.assignee_id = None
     if "assignee_id" in data:
         if req.assignment_scope == "person":
-            if not data["assignee_id"]:
-                raise HTTPException(status_code=400, detail="Укажите исполнителя")
-            validate_assignee_in_department(db, data["assignee_id"], req.target_department_id)
-            req.assignee_id = data["assignee_id"]
+            if data["assignee_id"]:
+                validate_request_assignee(db, data["assignee_id"], req.target_department_id, type_id=req.type_id)
+                req.assignee_id = data["assignee_id"]
+            else:
+                req.assignee_id = None
         elif data["assignee_id"]:
             raise HTTPException(status_code=400, detail="Исполнитель задаётся только для режима person")
 
@@ -1118,7 +1134,7 @@ def delegate_stage(
     if assignment_scope == "person":
         if not assignee_id:
             raise HTTPException(status_code=400, detail="Укажите исполнителя")
-        validate_assignee_in_department(db, assignee_id, target_department_id)
+        validate_request_assignee(db, assignee_id, target_department_id, type_id=type_id)
     else:
         assignee_id = None
 
@@ -1181,18 +1197,14 @@ def delegate_stage(
                 db,
                 user_id=child.head_id,
                 ntype="request.submitted_to_dept",
-                title=f"Делегированная задача {child.number}",
+                title=(
+                    f"Назначьте исполнителя: {child.number}"
+                    if assignment_scope == "department"
+                    else f"Делегированная задача {child.number}"
+                ),
                 body=title,
                 entity_type="request",
                 entity_id=child.number,
-            )
-        if assignment_scope == "department":
-            _notify_department(
-                db,
-                child,
-                ntype="request.submitted_to_dept",
-                title=f"Делегированная задача: {child.number}",
-                body=title,
             )
     else:
         _add_status_history(db, child, initiator_id, None, "assigned", "Делегированная задача")
@@ -1572,6 +1584,63 @@ def delete_checklist_item(
     db.commit()
 
 
+def _purge_request_files(db: Session, req: Request, base: Path) -> None:
+    for att in list(req.attachments or []):
+        remove_file(base / att.stored_path)
+    for stage in list(req.stages or []):
+        for att in list(stage.attachments or []):
+            remove_file(base / att.stored_path)
+    req_dir = base / str(req.id)
+    if req_dir.exists():
+        shutil.rmtree(req_dir, ignore_errors=True)
+
+
+def _purge_request_tree(db: Session, req: Request, settings) -> None:
+    children = db.scalars(select(Request).where(Request.parent_request_id == req.id)).all()
+    for child in children:
+        _purge_request_tree(db, child, settings)
+
+    for stage in db.scalars(select(RequestStage).where(RequestStage.delegated_request_id == req.id)).all():
+        stage.delegated_request_id = None
+        if stage.status == "waiting":
+            stage.status = "pending"
+        stage.updated_at = _now()
+
+    _purge_request_files(db, req, settings.attachments_path)
+
+    for channel in db.scalars(select(ChatChannel).where(ChatChannel.request_id == req.id)).all():
+        db.delete(channel)
+
+    db.execute(
+        delete(Notification).where(
+            Notification.entity_type == "request",
+            Notification.entity_id == req.number,
+        )
+    )
+    db.delete(req)
+
+
+def delete_request(db: Session, user: dict[str, Any], req: Request, http_request: HttpRequest) -> None:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Удалять заявки может только администратор")
+
+    settings = get_settings()
+    before = request_to_dict(db, req, include_details=False)
+    number = req.number
+    log_audit(
+        db,
+        request=http_request,
+        actor=user,
+        action="request.deleted",
+        entity_type="request",
+        entity_id=number,
+        before=before,
+        meta={"title": before.get("title")},
+    )
+    _purge_request_tree(db, req, settings)
+    db.commit()
+
+
 def get_history(db: Session, req: Request) -> list[dict[str, Any]]:
     rows = db.scalars(
         select(RequestStatusHistory)
@@ -1604,41 +1673,15 @@ def list_requests(
     limit: int = 200,
     offset: int = 0,
 ) -> list[dict[str, Any]]:
+    from backend.access import apply_request_visibility
+
     q = select(Request).order_by(Request.updated_at.desc())
-    role = user.get("role")
     uid = uuid.UUID(user["id"])
 
     if mine:
         q = q.where(Request.initiator_id == uid)
-    elif role == "employee":
-        dept_filter = []
-        if user.get("department_id"):
-            dept = uuid.UUID(user["department_id"])
-            dept_filter.append(
-                (Request.assignment_scope == "department") & (Request.target_department_id == dept)
-            )
-        q = q.where(
-            or_(
-                Request.initiator_id == uid,
-                Request.assignee_id == uid,
-                Request.id.in_(select(RequestWatcher.request_id).where(RequestWatcher.user_id == uid)),
-                *dept_filter,
-            )
-        )
-    elif role == "head" and user.get("department_id"):
-        dept = uuid.UUID(user["department_id"])
-        q = q.where(
-            (Request.target_department_id == dept)
-            | (Request.initiator_id == uid)
-            | (Request.assignee_id == uid)
-            | Request.id.in_(select(RequestWatcher.request_id).where(RequestWatcher.user_id == uid))
-        )
-    elif role not in {"management", "admin"}:
-        q = q.where(
-            (Request.initiator_id == uid)
-            | (Request.assignee_id == uid)
-            | Request.id.in_(select(RequestWatcher.request_id).where(RequestWatcher.user_id == uid))
-        )
+    else:
+        q = apply_request_visibility(q, user)
 
     if status:
         q = q.where(Request.status == status)

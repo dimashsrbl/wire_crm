@@ -24,8 +24,17 @@ MAGIC_BY_EXTENSION: dict[str, tuple[bytes, ...]] = {
     ".webp": (b"RIFF",),
     ".zip": (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
     ".docx": (b"PK\x03\x04",),
+    ".docm": (b"PK\x03\x04",),
     ".xlsx": (b"PK\x03\x04",),
+    ".xlsm": (b"PK\x03\x04",),
     ".pptx": (b"PK\x03\x04",),
+    ".bmp": (b"BM",),
+    ".tif": (b"II*\x00", b"MM\x00*"),
+    ".tiff": (b"II*\x00", b"MM\x00*"),
+    ".rtf": (b"{\\rtf",),
+    ".doc": (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",),
+    ".xls": (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",),
+    ".ppt": (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",),
 }
 TEXT_EXTENSIONS = {".txt", ".csv", ".md"}
 
@@ -83,7 +92,7 @@ def _scan(path: Path) -> None:
 
 
 def _validate_archive(path: Path, ext: str, max_bytes: int) -> None:
-    if ext not in {".zip", ".docx", ".xlsx", ".pptx"}:
+    if ext not in {".zip", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx"}:
         return
     try:
         with zipfile.ZipFile(path) as archive:
@@ -94,7 +103,13 @@ def _validate_archive(path: Path, ext: str, max_bytes: int) -> None:
                 raise HTTPException(status_code=415, detail="Слишком большой распакованный архив")
             if any(Path(name).suffix.lower() in EXECUTABLE_EXTENSIONS for name in names):
                 raise HTTPException(status_code=415, detail="Архив содержит исполняемый файл")
-            required_prefix = {".docx": "word/", ".xlsx": "xl/", ".pptx": "ppt/"}.get(ext)
+            required_prefix = {
+                ".docx": "word/",
+                ".docm": "word/",
+                ".xlsx": "xl/",
+                ".xlsm": "xl/",
+                ".pptx": "ppt/",
+            }.get(ext)
             if required_prefix and (
                 "[Content_Types].xml" not in names
                 or not any(name.startswith(required_prefix) for name in names)

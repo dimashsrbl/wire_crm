@@ -1,0 +1,8 @@
+{
+  "name": "wiretech-bom-sheet",
+  "private": true,
+  "description": "BOM Excel-like sheet. Runtime uses CDN Univer (+ local fallback). Optional Vite build can be added when Node is available.",
+  "scripts": {
+    "note": "echo Use /static/bom-sheet/bom-sheet.js (Univer CDN) and bom-fallback.js"
+  }
+}

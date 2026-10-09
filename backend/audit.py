@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import Request
 from sqlalchemy.orm import Session
 
+from backend.login_security import client_ip
 from backend.models.orm import AuditEvent
 
 
@@ -35,7 +36,7 @@ def log_audit(
     ip = None
     user_agent = None
     if request is not None:
-        ip = request.client.host if request.client else None
+        ip = client_ip(request)
         user_agent = request.headers.get("User-Agent")
 
     event = AuditEvent(

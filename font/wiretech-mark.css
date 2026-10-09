@@ -1,0 +1,17 @@
+/* Собственный шрифт WireTech Mark. Подключение: <link rel="stylesheet" href="/static/fonts/wiretech-mark.css"> */
+@font-face {
+  font-family: "WireTech Mark";
+  src:
+    url("/static/fonts/WireTechMark-Regular.woff2") format("woff2"),
+    url("/static/fonts/WireTechMark-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Утилита для подписей и маркировки: буквы стоят в фиксированной сетке. */
+.wt-mark {
+  font-family: "WireTech Mark", ui-monospace, monospace;
+  letter-spacing: 0.06em;
+  font-feature-settings: "tnum" 0;
+}

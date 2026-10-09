@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.access import require_request_access
-from backend.auth import require_user
+from backend.auth import require_admin, require_user
 from backend.db import get_db
 from backend.models.orm import Request as RequestModel
 from backend.schemas.api import (
@@ -24,11 +24,15 @@ from backend.schemas.api import (
     RequestStageCreate,
     RequestStageUpdate,
     RequestStatus,
+    RequestTreeChecklistCommentCreate,
+    RequestTreeChecklistItemCreate,
+    RequestTreeChecklistItemUpdate,
     RequestUpdate,
     RevisionRequest,
     StageDelegateCreate,
     WatcherCreate,
 )
+from backend.services import request_checklist_tree_service as rcts
 from backend.services import request_export_service as export_service
 from backend.services import request_service as rs
 from backend.upload_security import safe_filename
@@ -70,7 +74,10 @@ def list_requests(
 def export_requests_xlsx(
     request: Request,
     db: Session = Depends(get_db),
-    scope: str = Query(default="all", pattern="^(all|assigned|department|to-accept|to-review|my-requests|overdue|escalated)$"),
+    scope: str = Query(
+        default="all",
+        pattern="^(all|assigned|in-progress|revision|department|to-accept|to-review|my-requests|overdue|escalated|pr)$",
+    ),
     date_mode: str = Query(default="all", pattern="^(all|today|day|period)$"),
     date_field: str = Query(default="created_at", pattern="^(created_at|due_at|closed_at|updated_at)$"),
     day: date | None = None,
@@ -78,7 +85,7 @@ def export_requests_xlsx(
     to_date: date | None = None,
     status: RequestStatus | None = None,
     department_id: uuid.UUID | None = None,
-    priority: str | None = Query(default=None, pattern="^(low|normal|high|urgent)$"),
+    priority: str | None = Query(default=None, pattern="^(low|normal|high|urgent|critical)$"),
     overdue_only: bool = False,
 ):
     user = require_user(request)
@@ -100,7 +107,7 @@ def export_requests_xlsx(
     return Response(
         content=content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="wiretech-requests-{stamp}.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="wireflow-requests-{stamp}.xlsx"'},
     )
 
 
@@ -264,11 +271,13 @@ def add_comment(ref: str, body: CommentCreate, request: Request, db: Session = D
 
 
 @router.post("/{ref}/attachments")
-async def upload_attachment(ref: str, request: Request, db: Session = Depends(get_db), file: UploadFile = File(...)):
+async def upload_attachment(
+    ref: str, request: Request, db: Session = Depends(get_db), files: list[UploadFile] = File(...)
+):
     user = require_user(request)
     req = _get_request(db, ref)
-    att = rs.save_attachment(db, user, req, file, request)
-    return {"id": str(att.id), "filename": att.filename, "size": att.size}
+    items = [rs.save_attachment(db, user, req, file, request) for file in (files or []) if file and file.filename]
+    return [{"id": str(att.id), "filename": att.filename, "size": att.size} for att in items]
 
 
 @router.get("/{ref}/attachments")
@@ -366,6 +375,108 @@ def delete_checklist(
     return {"ok": True}
 
 
+@router.get("/{ref}/tree-checklist")
+def list_tree_checklist(ref: str, request: Request, db: Session = Depends(get_db)):
+    user = require_user(request)
+    req = _get_request(db, ref)
+    return rcts.list_checklist(db, user, req)
+
+
+@router.post("/{ref}/tree-checklist")
+def create_tree_checklist_item(
+    ref: str,
+    body: RequestTreeChecklistItemCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    req = _get_request(db, ref)
+    return rcts.create_item(
+        db,
+        user,
+        req,
+        title=body.title,
+        description=body.description,
+        parent_id=body.parent_id,
+        assignee_id=body.assignee_id,
+    )
+
+
+@router.patch("/{ref}/tree-checklist/{item_id}")
+def update_tree_checklist_item(
+    ref: str,
+    item_id: uuid.UUID,
+    body: RequestTreeChecklistItemUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    req = _get_request(db, ref)
+    return rcts.update_item(db, user, req, item_id, body.model_dump(exclude_unset=True))
+
+
+@router.delete("/{ref}/tree-checklist/{item_id}")
+def delete_tree_checklist_item(
+    ref: str, item_id: uuid.UUID, request: Request, db: Session = Depends(get_db)
+):
+    user = require_user(request)
+    req = _get_request(db, ref)
+    return rcts.delete_item(db, user, req, item_id)
+
+
+@router.post("/{ref}/tree-checklist/{item_id}/comments")
+def add_tree_checklist_comment(
+    ref: str,
+    item_id: uuid.UUID,
+    body: RequestTreeChecklistCommentCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    req = _get_request(db, ref)
+    return rcts.add_comment(db, user, req, item_id, body.body)
+
+
+@router.post("/{ref}/tree-checklist/{item_id}/attachments")
+async def upload_tree_checklist_attachments(
+    ref: str,
+    item_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    files: list[UploadFile] = File(...),
+):
+    user = require_user(request)
+    req = _get_request(db, ref)
+    return rcts.upload_attachments(db, user, req, item_id, files)
+
+
+@router.get("/{ref}/tree-checklist/{item_id}/attachments/{attachment_id}")
+def download_tree_checklist_attachment(
+    ref: str,
+    item_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    req = _get_request(db, ref)
+    path, filename = rcts.get_attachment(db, user, req, item_id, attachment_id)
+    return FileResponse(path, filename=safe_filename(filename))
+
+
+@router.delete("/{ref}/tree-checklist/{item_id}/attachments/{attachment_id}")
+def delete_tree_checklist_attachment(
+    ref: str,
+    item_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    req = _get_request(db, ref)
+    return rcts.delete_attachment(db, user, req, item_id, attachment_id)
+
+
 @router.get("/{ref}/stages")
 def list_stages(ref: str, request: Request, db: Session = Depends(get_db)):
     user = require_user(request)
@@ -424,12 +535,16 @@ def add_stage_comment(ref: str, stage_id: uuid.UUID, body: RequestStageCommentCr
 
 @router.post("/{ref}/stages/{stage_id}/attachments")
 async def upload_stage_attachment(
-    ref: str, stage_id: uuid.UUID, request: Request, db: Session = Depends(get_db), file: UploadFile = File(...)
+    ref: str, stage_id: uuid.UUID, request: Request, db: Session = Depends(get_db), files: list[UploadFile] = File(...)
 ):
     user = require_user(request)
     req = _get_request(db, ref)
-    att = rs.save_stage_attachment(db, user, req, stage_id, file, request)
-    return {"id": str(att.id), "filename": att.filename, "size": att.size, "mime": att.mime}
+    items = [
+        rs.save_stage_attachment(db, user, req, stage_id, file, request)
+        for file in (files or [])
+        if file and file.filename
+    ]
+    return [{"id": str(att.id), "filename": att.filename, "size": att.size, "mime": att.mime} for att in items]
 
 
 @router.get("/{ref}/stages/{stage_id}/attachments/{aid}/file")
@@ -445,4 +560,12 @@ def delete_stage_attachment(ref: str, stage_id: uuid.UUID, aid: uuid.UUID, reque
     user = require_user(request)
     req = _get_request(db, ref)
     rs.delete_stage_attachment(db, user, req, stage_id, aid, request)
+    return {"ok": True}
+
+
+@router.delete("/{ref}")
+def delete_request(ref: str, request: Request, db: Session = Depends(get_db)):
+    user = require_admin(request)
+    req = _get_request(db, ref)
+    rs.delete_request(db, user, req, request)
     return {"ok": True}

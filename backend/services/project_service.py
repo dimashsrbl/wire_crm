@@ -2,27 +2,33 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend.access import (
     can_create_project,
+    can_create_project_for_department,
+    can_edit_project_checklist,
     can_manage_project,
     can_manage_project_members,
     can_view_project,
     get_project_member,
+    headed_department_ids,
     is_head_of_department,
     is_project_owner_or_manager,
     require_project_access,
 )
+from backend.config import ROOT_DIR
 from backend.models.orm import (
     Department,
     DepartmentHead,
     Project,
     ProjectActivity,
+    ProjectCommentAttachment,
     ProjectDepartment,
     ProjectMember,
     ProjectNumberSeq,
@@ -32,8 +38,9 @@ from backend.models.orm import (
     Request,
     User,
 )
-from backend.project_state_machine import TERMINAL_STATUSES, check_status_permission
+from backend.project_state_machine import TERMINAL_STATUSES, TRANSITIONS, check_status_permission
 from backend.services import notification_service as ns
+from backend.upload_security import remove_file, save_validated_upload
 
 ALLOWED_TYPES = {"department", "cross_department", "company", "product"}
 ALLOWED_VISIBILITY = {"department", "cross_department", "company"}
@@ -44,6 +51,12 @@ ALLOWED_DEPT_ROLES = {"owner", "contributor", "observer"}
 ALLOWED_PHASE_STATUSES = {"planned", "active", "done", "blocked"}
 ALLOWED_TASK_STATUSES = {"backlog", "todo", "in_progress", "review", "done", "cancelled"}
 ALLOWED_COLORS = {"blue", "green", "amber", "rose", "slate"}
+
+FEED_REPLY_PREVIEW = 2
+FEED_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
+FEED_ATTACHMENT_DIR = ROOT_DIR / "data" / "project_comments"
+FEED_ATTACHMENT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".csv", ".zip"}
+FEED_ATTACHMENT_MAX_FILES = 10
 
 PROJECT_TEMPLATES = [
     {
@@ -92,14 +105,20 @@ def _now() -> datetime:
 
 def next_project_code(db: Session) -> str:
     year = datetime.now().year
-    seq = db.get(ProjectNumberSeq, year)
-    if not seq:
-        seq = ProjectNumberSeq(year=year, last_number=0)
-        db.add(seq)
+    for _ in range(5):
+        seq = db.scalar(select(ProjectNumberSeq).where(ProjectNumberSeq.year == year).with_for_update())
+        if seq is None:
+            try:
+                with db.begin_nested():
+                    db.add(ProjectNumberSeq(year=year, last_number=0))
+                    db.flush()
+            except Exception:
+                continue
+            continue
+        seq.last_number += 1
         db.flush()
-    seq.last_number += 1
-    db.flush()
-    return f"PRJ-{year}-{seq.last_number:04d}"
+        return f"PRJ-{year}-{seq.last_number:04d}"
+    raise HTTPException(status_code=500, detail="Не удалось выделить код проекта")
 
 
 def _log_activity(
@@ -119,6 +138,38 @@ def _log_activity(
             meta_json=meta,
         )
     )
+
+
+def _notify_project_members(
+    db: Session,
+    project: Project,
+    *,
+    exclude_user_id: uuid.UUID | None,
+    ntype: str,
+    title: str,
+    body: str = "",
+) -> None:
+    """Уведомить всех участников проекта, кроме автора действия."""
+    member_ids = [
+        m.user_id
+        for m in db.scalars(select(ProjectMember).where(ProjectMember.project_id == project.id)).all()
+        if exclude_user_id is None or m.user_id != exclude_user_id
+    ]
+    if not member_ids:
+        return
+    ns.notify_many(
+        db,
+        member_ids,
+        ntype=ntype[:64],
+        title=(title or "")[:256],
+        body=(body or "")[:2000],
+        entity_type="project",
+        entity_id=str(project.id),
+    )
+
+
+def _actor_label(user: dict[str, Any]) -> str:
+    return (user.get("display_name") or user.get("login") or "Участник").strip()
 
 
 def _recalc_progress(db: Session, project: Project) -> None:
@@ -283,6 +334,7 @@ def _get_project(db: Session, project_id: uuid.UUID) -> Project:
 
 
 def _visible_project_ids(db: Session, user: dict[str, Any]) -> set[uuid.UUID] | None:
+    """None = все проекты (admin/management). Иначе — свои, отдел head'а или где в команде."""
     role = user.get("role")
     if role in {"admin", "management"}:
         return None
@@ -292,16 +344,19 @@ def _visible_project_ids(db: Session, user: dict[str, Any]) -> set[uuid.UUID] | 
     member_rows = db.scalars(select(ProjectMember.project_id).where(ProjectMember.user_id == uid)).all()
     ids.update(member_rows)
 
-    head_depts = db.scalars(select(DepartmentHead.department_id).where(DepartmentHead.user_id == uid)).all()
-    if head_depts:
-        owner_rows = db.scalars(
-            select(Project.id).where(Project.owner_department_id.in_(head_depts))
-        ).all()
-        ids.update(owner_rows)
-        linked_rows = db.scalars(
-            select(ProjectDepartment.project_id).where(ProjectDepartment.department_id.in_(head_depts))
-        ).all()
-        ids.update(linked_rows)
+    owned = db.scalars(select(Project.id).where(Project.owner_user_id == uid)).all()
+    ids.update(owned)
+
+    headed = headed_department_ids(db, uid)
+    if role == "head" and user.get("department_id"):
+        headed.add(uuid.UUID(str(user["department_id"])))
+    if headed:
+        ids.update(db.scalars(select(Project.id).where(Project.owner_department_id.in_(headed))).all())
+        ids.update(
+            db.scalars(
+                select(ProjectDepartment.project_id).where(ProjectDepartment.department_id.in_(headed))
+            ).all()
+        )
 
     return ids
 
@@ -421,7 +476,7 @@ def list_projects(
     return result
 
 
-def projects_summary(db: Session, user: dict[str, Any]) -> dict[str, int]:
+def projects_summary(db: Session, user: dict[str, Any]) -> dict[str, Any]:
     all_items = list_projects(db, user, view="all")
     my_items = list_projects(db, user, view="my")
     dept_items = list_projects(db, user, view="department")
@@ -441,6 +496,7 @@ def projects_summary(db: Session, user: dict[str, Any]) -> dict[str, int]:
             ]
         ),
         "archived": len([p for p in all_items if p["status"] in {"archived", "cancelled"}]),
+        "can_create": can_create_project(user, db),
     }
 
 
@@ -480,6 +536,27 @@ def get_project_detail(db: Session, user: dict[str, Any], project_id: uuid.UUID)
     data["my_role"] = member.role if member else None
     data["can_manage"] = can_manage_project(db, user, project)
     data["can_manage_members"] = can_manage_project_members(db, user, project)
+    data["can_edit_checklist"] = can_edit_project_checklist(db, user, project)
+    uid = uuid.UUID(user["id"])
+    is_owner = project.owner_user_id == uid or bool(member and member.role == "owner")
+    is_manager = bool(member and member.role == "manager")
+    is_owner_department_head = is_head_of_department(db, uid, project.owner_department_id)
+    is_management = user.get("role") in {"management", "admin"}
+    allowed_statuses = []
+    for candidate in TRANSITIONS.get(project.status, []):
+        if check_status_permission(
+            project.status,
+            candidate,
+            is_project_owner=is_owner,
+            is_project_manager=is_manager,
+            is_owner_department_head=is_owner_department_head,
+            is_management=is_management,
+        ):
+            allowed_statuses.append(candidate)
+    data["available_statuses"] = allowed_statuses
+    data["progress_mode"] = "phases" if db.scalar(
+        select(func.count()).select_from(ProjectPhase).where(ProjectPhase.project_id == project.id)
+    ) else "tasks"
     return data
 
 
@@ -504,9 +581,8 @@ def create_project(db: Session, user: dict[str, Any], payload: dict[str, Any]) -
     else:
         raise HTTPException(status_code=400, detail="Укажите отдел-владелец")
 
-    if role not in {"management", "admin"}:
-        if not is_head_of_department(db, uid, owner_department_id):
-            raise HTTPException(status_code=403, detail="Можно создавать проекты только для своего отдела")
+    if not can_create_project_for_department(db, user, owner_department_id):
+        raise HTTPException(status_code=403, detail="Можно создавать проекты только для своего отдела")
 
     owner_user_id = payload.get("owner_user_id")
     owner_user_id = uuid.UUID(str(owner_user_id)) if owner_user_id else uid
@@ -624,6 +700,34 @@ def update_project(db: Session, user: dict[str, Any], project_id: uuid.UUID, pay
 
     _recalc_progress(db, project)
     _log_activity(db, project.id, uid, "project.updated", f"Обновлён проект «{project.name}»")
+    # Статус уже уведомил в _transition_status — для остальных правок шлём всем.
+    non_status = {
+        k: v
+        for k, v in (payload or {}).items()
+        if k not in {"status", "status_comment"} and v is not None
+    }
+    if non_status:
+        who = _actor_label(user)
+        bits = []
+        if "name" in non_status:
+            bits.append("название")
+        if "description" in non_status:
+            bits.append("описание")
+        if "priority" in non_status:
+            bits.append("приоритет")
+        if "due_at" in non_status or "start_at" in non_status:
+            bits.append("сроки")
+        if "progress_percent" in non_status:
+            bits.append("прогресс")
+        what = ", ".join(bits) if bits else "параметры"
+        _notify_project_members(
+            db,
+            project,
+            exclude_user_id=uid,
+            ntype="project.updated",
+            title=f"Проект {project.code}: обновлён",
+            body=f"{who} изменил(а) {what} в «{project.name}»",
+        )
     db.commit()
     return get_project_detail(db, user, project.id)
 
@@ -674,21 +778,14 @@ def _transition_status(
         f"Статус: {old_status} → {new_status}",
         {"from": old_status, "to": new_status},
     )
-    member_ids = [
-        m.user_id
-        for m in db.scalars(select(ProjectMember).where(ProjectMember.project_id == project.id)).all()
-        if m.user_id != uid
-    ]
-    if member_ids:
-        ns.notify_many(
-            db,
-            member_ids,
-            ntype="project.status_changed",
-            title=f"Проект {project.code}: статус изменён",
-            body=f"«{project.name}»: {old_status} → {new_status}",
-            entity_type="project",
-            entity_id=str(project.id),
-        )
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uid,
+        ntype="project.status_changed",
+        title=f"Проект {project.code}: статус изменён",
+        body=f"«{project.name}»: {old_status} → {new_status}",
+    )
 
 
 def archive_project(db: Session, user: dict[str, Any], project_id: uuid.UUID) -> dict[str, Any]:
@@ -750,6 +847,15 @@ def add_member(db: Session, user: dict[str, Any], project_id: uuid.UUID, payload
         entity_type="project",
         entity_id=str(project.id),
     )
+    who = _actor_label(user)
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uuid.UUID(user["id"]),
+        ntype="project.member_added",
+        title=f"Проект {project.code}: новый участник",
+        body=f"{who} добавил(а) {target.display_name}",
+    )
     db.commit()
     db.refresh(row)
     return member_to_dict(row)
@@ -769,6 +875,17 @@ def update_member(
         row.role = payload["role"]
     if "workload_percent" in payload:
         row.workload_percent = payload["workload_percent"]
+    who = _actor_label(user)
+    target_user = db.get(User, row.user_id)
+    member_name = target_user.display_name if target_user else "участник"
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uuid.UUID(user["id"]),
+        ntype="project.member_updated",
+        title=f"Проект {project.code}: участник обновлён",
+        body=f"{who} изменил(а) данные участника {member_name}",
+    )
     db.commit()
     db.refresh(row)
     return member_to_dict(row)
@@ -784,7 +901,30 @@ def remove_member(db: Session, user: dict[str, Any], project_id: uuid.UUID, memb
         raise HTTPException(status_code=404, detail="Участник не найден")
     if row.role == "owner":
         raise HTTPException(status_code=400, detail="Нельзя удалить владельца проекта")
+    target_user = db.get(User, row.user_id)
+    member_name = target_user.display_name if target_user else "участник"
+    who = _actor_label(user)
+    removed_uid = row.user_id
     db.delete(row)
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uuid.UUID(user["id"]),
+        ntype="project.member_removed",
+        title=f"Проект {project.code}: участник удалён",
+        body=f"{who} удалил(а) {member_name}",
+    )
+    # уведомить и самого удалённого
+    if removed_uid != uuid.UUID(user["id"]):
+        ns.notify(
+            db,
+            user_id=removed_uid,
+            ntype="project.member_removed",
+            title=f"Вас удалили из проекта {project.code}",
+            body=project.name,
+            entity_type="project",
+            entity_id=str(project.id),
+        )
     db.commit()
     return {"ok": True}
 
@@ -836,6 +976,16 @@ def add_department(db: Session, user: dict[str, Any], project_id: uuid.UUID, pay
         uuid.UUID(user["id"]),
         "project.department_added",
         f"Подключён отдел {department_id}",
+    )
+    dept = db.get(Department, department_id)
+    dept_name = dept.name if dept else str(department_id)
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uuid.UUID(user["id"]),
+        ntype="project.updated",
+        title=f"Проект {project.code}: подключён отдел",
+        body=f"{_actor_label(user)} подключил(а) отдел «{dept_name}»",
     )
     db.commit()
     db.refresh(row)
@@ -916,6 +1066,15 @@ def create_phase(db: Session, user: dict[str, Any], project_id: uuid.UUID, paylo
     )
     db.add(row)
     _recalc_progress(db, project)
+    who = _actor_label(user)
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uuid.UUID(user["id"]),
+        ntype="project.phase_created",
+        title=f"Проект {project.code}: новый этап",
+        body=f"{who} добавил(а) этап «{row.name}»",
+    )
     db.commit()
     db.refresh(row)
     return phase_to_dict(row)
@@ -952,6 +1111,15 @@ def update_phase(
         row.owner_user_id = uuid.UUID(str(payload["owner_user_id"])) if payload["owner_user_id"] else None
 
     _recalc_progress(db, project)
+    who = _actor_label(user)
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uid,
+        ntype="project.phase_updated",
+        title=f"Проект {project.code}: этап обновлён",
+        body=f"{who} изменил(а) этап «{row.name}»",
+    )
     db.commit()
     db.refresh(row)
     return phase_to_dict(row)
@@ -965,11 +1133,21 @@ def delete_phase(db: Session, user: dict[str, Any], project_id: uuid.UUID, phase
     row = db.get(ProjectPhase, phase_id)
     if not row or row.project_id != project.id:
         raise HTTPException(status_code=404, detail="Этап не найден")
+    phase_name = row.name
     for task in db.scalars(select(ProjectTask).where(ProjectTask.phase_id == row.id)).all():
         task.phase_id = None
     db.delete(row)
     _recalc_progress(db, project)
-    _log_activity(db, project.id, uuid.UUID(user["id"]), "project.phase_deleted", f"Удалён этап «{row.name}»")
+    uid = uuid.UUID(user["id"])
+    _log_activity(db, project.id, uid, "project.phase_deleted", f"Удалён этап «{phase_name}»")
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uid,
+        ntype="project.phase_deleted",
+        title=f"Проект {project.code}: этап удалён",
+        body=f"{_actor_label(user)} удалил(а) этап «{phase_name}»",
+    )
     db.commit()
     return {"ok": True}
 
@@ -1041,6 +1219,7 @@ def create_task(db: Session, user: dict[str, Any], project_id: uuid.UUID, payloa
     )
     db.add(row)
     _recalc_progress(db, project)
+    who = _actor_label(user)
     if row.assignee_id:
         ns.notify(
             db,
@@ -1051,6 +1230,14 @@ def create_task(db: Session, user: dict[str, Any], project_id: uuid.UUID, payloa
             entity_type="project",
             entity_id=str(project.id),
         )
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uid,
+        ntype="project.task_created",
+        title=f"Проект {project.code}: новая задача",
+        body=f"{who} создал(а) задачу «{row.title}»",
+    )
     db.commit()
     db.refresh(row)
     return task_to_dict(row)
@@ -1107,6 +1294,18 @@ def update_task(
             entity_type="project",
             entity_id=str(project.id),
         )
+    who = _actor_label(user)
+    detail = row.title
+    if "status" in payload:
+        detail = f"«{row.title}» → {row.status}"
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uid,
+        ntype="project.task_updated",
+        title=f"Проект {project.code}: задача обновлена",
+        body=f"{who} изменил(а) {detail}",
+    )
     db.commit()
     db.refresh(row)
     return task_to_dict(row)
@@ -1138,13 +1337,24 @@ def delete_task(db: Session, user: dict[str, Any], project_id: uuid.UUID, task_i
     row = db.get(ProjectTask, task_id)
     if not row or row.project_id != project.id:
         raise HTTPException(status_code=404, detail="Задача не найдена")
+    title = row.title
     db.delete(row)
     _recalc_progress(db, project)
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uuid.UUID(user["id"]),
+        ntype="project.task_deleted",
+        title=f"Проект {project.code}: задача удалена",
+        body=f"{_actor_label(user)} удалил(а) задачу «{title}»",
+    )
     db.commit()
     return {"ok": True}
 
 
 def list_project_requests(db: Session, user: dict[str, Any], project_id: uuid.UUID) -> list[dict[str, Any]]:
+    from backend.access import can_view_request
+
     project = _get_project(db, project_id)
     require_project_access(db, user, project)
     rows = db.scalars(select(Request).where(Request.project_id == project.id).order_by(Request.created_at.desc())).all()
@@ -1159,6 +1369,7 @@ def list_project_requests(db: Session, user: dict[str, Any], project_id: uuid.UU
             "assignee_id": str(r.assignee_id) if r.assignee_id else None,
         }
         for r in rows
+        if can_view_request(db, user, r)
     ]
 
 
@@ -1189,8 +1400,18 @@ def add_comment(db: Session, user: dict[str, Any], project_id: uuid.UUID, body: 
     return _add_comment(db, user, project_id, body)
 
 
+def _attachment_dict(att: ProjectCommentAttachment) -> dict[str, Any]:
+    return {
+        "id": str(att.id),
+        "name": att.name,
+        "size": int(att.size or 0),
+        "created_at": att.created_at.isoformat() if att.created_at else None,
+    }
+
+
 def comment_to_dict(row) -> dict[str, Any]:
     author = getattr(row, "author", None)
+    atts = getattr(row, "attachments", None) or []
     return {
         "id": str(row.id),
         "body": row.body,
@@ -1199,6 +1420,7 @@ def comment_to_dict(row) -> dict[str, Any]:
         "task_id": str(row.task_id) if row.task_id else None,
         "parent_id": str(row.parent_id) if row.parent_id else None,
         "created_at": row.created_at.isoformat() if row.created_at else None,
+        "attachments": [_attachment_dict(a) for a in atts],
     }
 
 
@@ -1237,28 +1459,65 @@ def _add_comment(
             raise HTTPException(status_code=400, detail="Можно отвечать только на записи ленты")
     if sum(bool(x) for x in (phase_id, task_id, parent_id)) > 1:
         raise HTTPException(status_code=400, detail="Некорректная привязка комментария")
+    text = (body or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Текст сообщения обязателен")
     row = ProjectComment(
         project_id=project.id,
         phase_id=phase_id,
         task_id=task_id,
         parent_id=parent_id,
         author_id=uid,
-        body=body.strip(),
+        body=text,
     )
     db.add(row)
+    preview = text
+    if len(preview) > 120:
+        preview = preview[:117] + "…"
+    who = _actor_label(user)
     if parent_id:
         _log_activity(db, project.id, uid, "project.feed_reply", "Ответил в ленте проекта")
+        ntype, title, body_msg = (
+            "project.feed_reply",
+            f"Проект {project.code}: ответ в ленте",
+            f"{who}: «{preview}»",
+        )
     elif phase_id:
         _log_activity(db, project.id, uid, "project.comment", "Комментарий к этапу")
+        ntype, title, body_msg = (
+            "project.comment",
+            f"Проект {project.code}: комментарий к этапу",
+            f"{who}: «{preview}»",
+        )
     elif task_id:
         _log_activity(db, project.id, uid, "project.comment", "Комментарий к задаче")
+        ntype, title, body_msg = (
+            "project.comment",
+            f"Проект {project.code}: комментарий к задаче",
+            f"{who}: «{preview}»",
+        )
     else:
-        preview = body.strip()
-        if len(preview) > 120:
-            preview = preview[:117] + "…"
         _log_activity(db, project.id, uid, "project.feed_post", f"Опубликовал: «{preview}»")
+        ntype, title, body_msg = (
+            "project.feed_post",
+            f"Проект {project.code}: новая запись в ленте",
+            f"{who}: «{preview}»",
+        )
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uid,
+        ntype=ntype,
+        title=title,
+        body=body_msg,
+    )
     db.commit()
     db.refresh(row)
+    row = db.scalar(
+        select(ProjectComment)
+        .where(ProjectComment.id == row.id)
+        .options(joinedload(ProjectComment.author), selectinload(ProjectComment.attachments))
+    )
     return comment_to_dict(row)
 
 
@@ -1275,9 +1534,9 @@ def list_phase_comments(
     rows = db.scalars(
         select(ProjectComment)
         .where(ProjectComment.phase_id == phase_id)
-        .options(joinedload(ProjectComment.author))
+        .options(joinedload(ProjectComment.author), selectinload(ProjectComment.attachments))
         .order_by(ProjectComment.created_at)
-    ).all()
+    ).unique().all()
     return [comment_to_dict(r) for r in rows]
 
 
@@ -1294,9 +1553,9 @@ def list_task_comments(
     rows = db.scalars(
         select(ProjectComment)
         .where(ProjectComment.task_id == task_id)
-        .options(joinedload(ProjectComment.author))
+        .options(joinedload(ProjectComment.author), selectinload(ProjectComment.attachments))
         .order_by(ProjectComment.created_at)
-    ).all()
+    ).unique().all()
     return [comment_to_dict(r) for r in rows]
 
 
@@ -1319,24 +1578,35 @@ def list_feed_posts(
     *,
     limit: int = 50,
     offset: int = 0,
+    replies_preview: int = FEED_REPLY_PREVIEW,
+    q: str | None = None,
 ) -> list[dict[str, Any]]:
     from backend.models.orm import ProjectComment
 
     project = _get_project(db, project_id)
     require_project_access(db, user, project)
+    query = _normalize_feed_query(q)
+
+    base_where = [
+        ProjectComment.project_id == project.id,
+        ProjectComment.phase_id.is_(None),
+        ProjectComment.task_id.is_(None),
+        ProjectComment.parent_id.is_(None),
+    ]
+    if query:
+        matched_ids = _feed_post_ids_matching(db, project.id, query)
+        if not matched_ids:
+            return []
+        base_where.append(ProjectComment.id.in_(matched_ids))
+
     rows = db.scalars(
         select(ProjectComment)
-        .where(
-            ProjectComment.project_id == project.id,
-            ProjectComment.phase_id.is_(None),
-            ProjectComment.task_id.is_(None),
-            ProjectComment.parent_id.is_(None),
-        )
-        .options(joinedload(ProjectComment.author))
+        .where(*base_where)
+        .options(joinedload(ProjectComment.author), selectinload(ProjectComment.attachments))
         .order_by(ProjectComment.created_at.desc())
         .limit(limit)
         .offset(offset)
-    ).all()
+    ).unique().all()
     post_ids = [r.id for r in rows]
     counts: dict[uuid.UUID, int] = {}
     replies_by_parent: dict[uuid.UUID, list[dict[str, Any]]] = {}
@@ -1350,19 +1620,104 @@ def list_feed_posts(
         reply_rows = db.scalars(
             select(ProjectComment)
             .where(ProjectComment.parent_id.in_(post_ids))
-            .options(joinedload(ProjectComment.author))
+            .options(joinedload(ProjectComment.author), selectinload(ProjectComment.attachments))
             .order_by(ProjectComment.created_at)
-        ).all()
+        ).unique().all()
         for reply in reply_rows:
             replies_by_parent.setdefault(reply.parent_id, []).append(comment_to_dict(reply))
-    return [
-        {
-            **comment_to_dict(row),
-            "reply_count": counts.get(row.id, 0),
-            "replies": replies_by_parent.get(row.id, []),
-        }
-        for row in rows
-    ]
+    preview_n = max(0, int(replies_preview))
+    result = []
+    for row in rows:
+        all_replies = replies_by_parent.get(row.id, [])
+        post_dict = comment_to_dict(row)
+        if query:
+            matched_replies = [r for r in all_replies if _comment_dict_matches(r, query)]
+            # При поиске показываем совпавшие ответы (до 20), иначе обычный превью.
+            if matched_replies:
+                preview = matched_replies[:20]
+            else:
+                preview = all_replies[-preview_n:] if preview_n else []
+            truncated = len(all_replies) > len(preview)
+        else:
+            preview = all_replies[-preview_n:] if preview_n else []
+            truncated = len(all_replies) > len(preview)
+        result.append(
+            {
+                **post_dict,
+                "reply_count": counts.get(row.id, 0),
+                "replies": preview,
+                "replies_truncated": truncated,
+                "search_match": bool(query),
+            }
+        )
+    return result
+
+
+def _normalize_feed_query(q: str | None) -> str | None:
+    text = (q or "").strip()
+    if not text:
+        return None
+    return text[:200]
+
+
+def _feed_post_ids_matching(db: Session, project_id: uuid.UUID, query: str) -> set[uuid.UUID]:
+    """Посты ленты, где совпал текст поста / ответа / имя вложения."""
+    from backend.models.orm import ProjectComment
+
+    pattern = f"%{query}%"
+    matched: set[uuid.UUID] = set()
+
+    # Текст поста
+    matched.update(
+        db.scalars(
+            select(ProjectComment.id).where(
+                ProjectComment.project_id == project_id,
+                ProjectComment.phase_id.is_(None),
+                ProjectComment.task_id.is_(None),
+                ProjectComment.parent_id.is_(None),
+                ProjectComment.body.ilike(pattern),
+            )
+        ).all()
+    )
+
+    # Текст ответа → родительский пост
+    matched.update(
+        db.scalars(
+            select(ProjectComment.parent_id).where(
+                ProjectComment.project_id == project_id,
+                ProjectComment.parent_id.is_not(None),
+                ProjectComment.phase_id.is_(None),
+                ProjectComment.task_id.is_(None),
+                ProjectComment.body.ilike(pattern),
+            )
+        ).all()
+    )
+
+    # Имя файла на посте или ответе
+    att_rows = db.execute(
+        select(ProjectComment.id, ProjectComment.parent_id)
+        .join(ProjectCommentAttachment, ProjectCommentAttachment.comment_id == ProjectComment.id)
+        .where(
+            ProjectComment.project_id == project_id,
+            ProjectComment.phase_id.is_(None),
+            ProjectComment.task_id.is_(None),
+            ProjectCommentAttachment.name.ilike(pattern),
+        )
+    ).all()
+    for comment_id, parent_id in att_rows:
+        matched.add(parent_id or comment_id)
+
+    return {pid for pid in matched if pid is not None}
+
+
+def _comment_dict_matches(item: dict[str, Any], query: str) -> bool:
+    q = query.casefold()
+    if q in (item.get("body") or "").casefold():
+        return True
+    for att in item.get("attachments") or []:
+        if q in (att.get("name") or "").casefold():
+            return True
+    return False
 
 
 def list_post_replies(
@@ -1378,16 +1733,155 @@ def list_post_replies(
     rows = db.scalars(
         select(ProjectComment)
         .where(ProjectComment.parent_id == post_id)
-        .options(joinedload(ProjectComment.author))
+        .options(joinedload(ProjectComment.author), selectinload(ProjectComment.attachments))
         .order_by(ProjectComment.created_at)
-    ).all()
+    ).unique().all()
     return [comment_to_dict(r) for r in rows]
+
+
+def get_feed_post(
+    db: Session, user: dict[str, Any], project_id: uuid.UUID, post_id: uuid.UUID
+) -> dict[str, Any]:
+    """Полная запись ленты + вся история ответов (для модалки)."""
+    from backend.models.orm import ProjectComment
+
+    project = _get_project(db, project_id)
+    require_project_access(db, user, project)
+    post = db.scalar(
+        select(ProjectComment)
+        .where(ProjectComment.id == post_id)
+        .options(joinedload(ProjectComment.author), selectinload(ProjectComment.attachments))
+    )
+    if not post or post.project_id != project.id or not _is_feed_post(post):
+        raise HTTPException(status_code=404, detail="Запись не найдена")
+    replies = list_post_replies(db, user, project_id, post_id)
+    return {
+        **comment_to_dict(post),
+        "reply_count": len(replies),
+        "replies": replies,
+        "replies_truncated": False,
+    }
 
 
 def add_post_reply(
     db: Session, user: dict[str, Any], project_id: uuid.UUID, post_id: uuid.UUID, body: str
 ) -> dict[str, Any]:
     return _add_comment(db, user, project_id, body, parent_id=post_id)
+
+
+def _get_feed_comment(db: Session, project_id: uuid.UUID, comment_id: uuid.UUID):
+    from backend.models.orm import ProjectComment
+
+    row = db.get(ProjectComment, comment_id)
+    if not row or row.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Запись не найдена")
+    # Вложения только для ленты (пост или ответ к посту).
+    if row.phase_id or row.task_id:
+        raise HTTPException(status_code=400, detail="Вложения доступны для записей ленты")
+    if row.parent_id:
+        parent = db.get(ProjectComment, row.parent_id)
+        if not parent or not _is_feed_post(parent):
+            raise HTTPException(status_code=400, detail="Вложения доступны для записей ленты")
+    return row
+
+
+def upload_comment_attachments(
+    db: Session,
+    user: dict[str, Any],
+    project_id: uuid.UUID,
+    comment_id: uuid.UUID,
+    files: list[UploadFile],
+) -> dict[str, Any]:
+    from backend.models.orm import ProjectComment
+
+    project = _get_project(db, project_id)
+    require_project_access(db, user, project)
+    row = _get_feed_comment(db, project.id, comment_id)
+    if not files:
+        raise HTTPException(status_code=400, detail="Файлы не переданы")
+    if len(files) > FEED_ATTACHMENT_MAX_FILES:
+        raise HTTPException(status_code=400, detail=f"Не больше {FEED_ATTACHMENT_MAX_FILES} файлов за раз")
+    uid = uuid.UUID(user["id"])
+    dest = FEED_ATTACHMENT_DIR / str(project.id) / str(row.id)
+    for file in files:
+        path, original_name, _mime, size = save_validated_upload(file, dest, max_bytes=FEED_ATTACHMENT_MAX_BYTES)
+        if path.suffix.lower() not in FEED_ATTACHMENT_SUFFIXES:
+            remove_file(path)
+            raise HTTPException(status_code=415, detail="Допустимы PDF, Office, изображения, txt/csv или zip")
+        rel = str(path.relative_to(ROOT_DIR)).replace("\\", "/")
+        db.add(
+            ProjectCommentAttachment(
+                comment_id=row.id,
+                uploaded_by_id=uid,
+                path=rel,
+                name=(original_name or path.name)[:256],
+                size=int(size or 0),
+            )
+        )
+    who = _actor_label(user)
+    names = [f.filename for f in files if f and f.filename][:5]
+    _notify_project_members(
+        db,
+        project,
+        exclude_user_id=uid,
+        ntype="project.attachment",
+        title=f"Проект {project.code}: файлы в ленте",
+        body=f"{who} прикрепил(а): {', '.join(names) if names else 'файл'}",
+    )
+    db.commit()
+    refreshed = db.scalar(
+        select(ProjectComment)
+        .where(ProjectComment.id == row.id)
+        .options(joinedload(ProjectComment.author), selectinload(ProjectComment.attachments))
+    )
+    return comment_to_dict(refreshed)
+
+
+def get_comment_attachment(
+    db: Session,
+    user: dict[str, Any],
+    project_id: uuid.UUID,
+    comment_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+) -> tuple[Path, str]:
+    project = _get_project(db, project_id)
+    require_project_access(db, user, project)
+    row = _get_feed_comment(db, project.id, comment_id)
+    att = db.get(ProjectCommentAttachment, attachment_id)
+    if not att or att.comment_id != row.id:
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    path = ROOT_DIR / att.path
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    return path, att.name
+
+
+def delete_comment_attachment(
+    db: Session,
+    user: dict[str, Any],
+    project_id: uuid.UUID,
+    comment_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+) -> dict[str, Any]:
+    from backend.models.orm import ProjectComment
+
+    project = _get_project(db, project_id)
+    require_project_access(db, user, project)
+    row = _get_feed_comment(db, project.id, comment_id)
+    att = db.get(ProjectCommentAttachment, attachment_id)
+    if not att or att.comment_id != row.id:
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    if str(att.uploaded_by_id) != user["id"] and str(row.author_id) != user["id"] and not can_manage_project(db, user, project):
+        raise HTTPException(status_code=403, detail="Нет прав удалить файл")
+    remove_file(ROOT_DIR / att.path)
+    db.delete(att)
+    db.commit()
+    refreshed = db.scalar(
+        select(ProjectComment)
+        .where(ProjectComment.id == row.id)
+        .options(joinedload(ProjectComment.author), selectinload(ProjectComment.attachments))
+    )
+    return comment_to_dict(refreshed)
 
 
 def get_project_feed(
@@ -1397,10 +1891,13 @@ def get_project_feed(
     *,
     limit: int = 50,
     activity_limit: int = 30,
+    q: str | None = None,
 ) -> dict[str, Any]:
+    query = _normalize_feed_query(q)
     return {
-        "posts": list_feed_posts(db, user, project_id, limit=limit),
-        "activity": list_activity(db, user, project_id, limit=activity_limit),
+        "q": query,
+        "posts": list_feed_posts(db, user, project_id, limit=limit, q=query),
+        "activity": [] if query else list_activity(db, user, project_id, limit=activity_limit),
     }
 
 

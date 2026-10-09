@@ -146,6 +146,12 @@ def test_strict_enums_and_message_bounds() -> None:
             target_department_id=uuid4(),
             priority="immediate",
         )
+    RequestCreate(
+        type_id=uuid4(),
+        title="Request",
+        target_department_id=uuid4(),
+        priority="critical",
+    )
     with pytest.raises(ValidationError):
         RequestStageUpdate(status="finished")
     with pytest.raises(ValidationError):

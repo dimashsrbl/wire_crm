@@ -96,6 +96,18 @@ def test_login_rate_limiter_locks_and_resets() -> None:
     assert limiter.retry_after("client", now=3) == 0
 
 
+def test_login_rate_limiter_clear_for_login() -> None:
+    limiter = LoginRateLimiter(max_attempts=2, window_seconds=10, lockout_seconds=30)
+    limiter.failure("10.0.0.1:user.a", now=1)
+    limiter.failure("10.0.0.1:user.a", now=2)
+    assert limiter.retry_after("10.0.0.1:user.a", now=3) > 0
+    assert limiter.clear_for_login("user.a") == 1
+    assert limiter.retry_after("10.0.0.1:user.a", now=3) == 0
+    limiter.failure("1.1.1.1:other", now=4)
+    limiter.failure("1.1.1.1:other", now=5)
+    assert limiter.clear_all() == 1
+
+
 def test_cookie_auth_requires_csrf_and_adds_security_headers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(auth_module, "is_auth_disabled", lambda: False)
     monkeypatch.setattr(

@@ -3,16 +3,29 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>WireTech — Задачи и согласования</title>
+  <meta name="color-scheme" content="light dark" />
+  <title>WireFlow — Задачи и согласования</title>
   <link rel="icon" type="image/png" href="/static/images/favicon.png" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <script>
+    (function () {
+      try {
+        var stored = localStorage.getItem("wiretech-theme") || "system";
+        var dark = stored === "dark" || (stored !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.setAttribute("data-theme", stored === "light" || stored === "dark" ? stored : "system");
+        document.documentElement.setAttribute("data-color-scheme", dark ? "dark" : "light");
+        document.documentElement.style.colorScheme = dark ? "dark" : "light";
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css?v=20261008a" />
+  <link rel="stylesheet" href="/static/fonts/wiretech-mark.css?v=20260810b" />
 </head>
 <body>
   <div id="loginOverlay" class="login-overlay hidden">
     <div class="login-card">
       <div class="login-brand">
-        <img src="/static/images/logo.png" alt="WireTech" class="brand-logo brand-logo-login" />
-        <p class="login-tagline">Система заявок и согласований</p>
+        <img src="/static/images/logo.png" alt="WireFlow" class="brand-logo brand-logo-login" />
+        <p class="login-tagline">WireFlow · Заявки и согласования</p>
       </div>
       <form id="loginForm" class="form-stack">
         <label class="field">
@@ -26,6 +39,11 @@
         <p id="loginError" class="form-error hidden"></p>
         <button type="submit" class="btn btn-primary btn-block">Войти в систему</button>
       </form>
+      <div class="theme-switch theme-switch-login" role="group" aria-label="Тема оформления">
+        <button type="button" class="theme-switch-btn" data-theme-set="light" title="Светлая" onclick="setAppTheme('light')">☀ Светлая</button>
+        <button type="button" class="theme-switch-btn" data-theme-set="dark" title="Тёмная" onclick="setAppTheme('dark')">☾ Тёмная</button>
+        <button type="button" class="theme-switch-btn" data-theme-set="system" title="Как в системе" onclick="setAppTheme('system')">Ⓐ Авто</button>
+      </div>
     </div>
   </div>
 
@@ -33,13 +51,18 @@
     <button id="sidebarBackdrop" class="sidebar-backdrop hidden" type="button" aria-label="Закрыть меню"></button>
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-head">
-        <img src="/static/images/logo.png" alt="WireTech" class="brand-logo brand-logo-sidebar" />
+        <img src="/static/images/logo.png" alt="WireFlow" class="brand-logo brand-logo-sidebar" />
         <div class="sidebar-head-user">
           <div id="userLabel" class="sidebar-user"></div>
         </div>
       </div>
       <nav id="mainNav" class="sidebar-nav"></nav>
       <div class="sidebar-foot">
+        <div class="theme-switch" role="group" aria-label="Тема оформления">
+          <button type="button" class="theme-switch-btn" data-theme-set="light" title="Светлая" onclick="setAppTheme('light')">☀</button>
+          <button type="button" class="theme-switch-btn" data-theme-set="dark" title="Тёмная" onclick="setAppTheme('dark')">☾</button>
+          <button type="button" class="theme-switch-btn" data-theme-set="system" title="Как в системе" onclick="setAppTheme('system')">Ⓐ</button>
+        </div>
         <a href="#notifications" id="notifBadge" class="notif-badge-link hidden"></a>
         <button id="logoutBtn" class="btn btn-ghost btn-block">Выйти</button>
       </div>
@@ -47,11 +70,33 @@
     <main class="main">
       <header class="main-header">
         <button id="menuBtn" class="menu-btn" type="button" aria-label="Открыть меню" aria-controls="sidebar" aria-expanded="false">☰</button>
-        <h1 id="pageTitle">Входящие</h1>
+        <div class="page-title-wrap">
+          <button type="button" id="pageBackBtn" class="btn btn-link page-back-btn hidden" onclick="goPageBack()">← Назад</button>
+          <h1 id="pageTitle">Входящие</h1>
+        </div>
         <div id="headerActions"></div>
       </header>
       <section id="pageContent" class="main-content"></section>
     </main>
+    <nav id="mobileTabBar" class="mobile-tabbar" aria-label="Мобильная навигация" hidden>
+      <button type="button" class="mobile-tab" data-mobile-tab="inbox" onclick="navigate('#inbox')" aria-label="Дашборд">
+        <span class="mobile-tab-icon" aria-hidden="true">⌂</span>
+        <span class="mobile-tab-label">Задачи</span>
+      </button>
+      <button type="button" class="mobile-tab" data-mobile-tab="planner" onclick="navigate('#planner')" aria-label="Мои задачи">
+        <span class="mobile-tab-icon" aria-hidden="true">☑</span>
+        <span class="mobile-tab-label">Мои</span>
+      </button>
+      <button type="button" class="mobile-tab" data-mobile-tab="notifications" onclick="navigate('#notifications')" aria-label="Уведомления">
+        <span class="mobile-tab-icon" aria-hidden="true">🔔</span>
+        <span class="mobile-tab-label">Увед.</span>
+        <span class="mobile-tab-badge nav-notif-count hidden" id="mobileNotifCount"></span>
+      </button>
+      <button type="button" class="mobile-tab" data-mobile-tab="chat" onclick="navigate('#chat')" aria-label="Сообщения">
+        <span class="mobile-tab-icon" aria-hidden="true">💬</span>
+        <span class="mobile-tab-label">Чаты</span>
+      </button>
+    </nav>
   </div>
 
   <div id="modalOverlay" class="modal-overlay hidden">
@@ -75,6 +120,26 @@
   </div>
   <div id="toastRegion" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="/static/app.js"></script>
+  <button type="button" id="pageAiFab" class="page-ai-fab hidden" onclick="togglePageAiPanel()" title="Спросить у Димаша по WireFlow и этой странице" aria-controls="pageAiPanel" aria-expanded="false">Димаш<br>AI</button>
+  <aside id="pageAiPanel" class="page-ai-panel hidden" aria-label="Спросить у Димаша">
+    <div class="page-ai-head">
+      <div>
+        <strong>Димаш AI</strong>
+        <div id="pageAiContextLabel" class="page-ai-ctx muted">По текущей странице</div>
+      </div>
+      <button type="button" class="modal-close" onclick="closePageAiPanel()" aria-label="Закрыть">&times;</button>
+    </div>
+    <p class="page-ai-hint muted">Ищет по всей WireFlow (заявки, PR…) и по открытому экрану. История не сохраняется.</p>
+    <textarea id="pageAiInput" class="input page-ai-input" rows="3" placeholder="Например: сколько просроченных? что сейчас блокирует заявку?"></textarea>
+    <div class="page-ai-actions">
+      <button type="button" class="btn btn-primary btn-block" id="pageAiAskBtn" onclick="askPageAi()">Спросить у Димаша</button>
+    </div>
+    <div id="pageAiAnswer" class="page-ai-answer muted">Задайте вопрос Димашу по этой странице.</div>
+  </aside>
+
+  <script src="/static/bom-sheet/bom-fallback.js?v=20260811c"></script>
+  <script src="/static/bom-sheet/bom-sheet.js?v=20260805b"></script>
+  <script src="/static/app.js?v=20261009d"></script>
+  <script src="/static/dropzone.js?v=20260922a"></script>
 </body>
 </html>

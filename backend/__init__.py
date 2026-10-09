@@ -1,1 +1,1 @@
-"""WireTech CRM backend."""
+"""WireFlow backend."""

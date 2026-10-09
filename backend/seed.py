@@ -13,8 +13,10 @@ from backend.users import create_user, get_user_by_login
 DEPARTMENTS = [
     ("otk", "ОТК"),
     ("design", "Конструкторы"),
+    ("configurator", "Конфигуратор"),
     ("accounting", "Бухгалтерия"),
     ("procurement", "Закуп"),
+    ("logistics", "Логистика"),
     ("production", "Цех"),
     ("warehouse", "Склад"),
     ("pm", "Проджект-менеджеры"),
@@ -23,6 +25,11 @@ DEPARTMENTS = [
 ]
 
 REQUEST_TYPES = [
+    ("other", "Другое", None, 24),
+]
+
+# Старые категории оставлены только для справки; в новых установках не создаются.
+LEGACY_REQUEST_TYPES = [
     ("warehouse_issue", "Выдача материалов", "warehouse", 8),
     ("warehouse_receive", "Приёмка на склад", "warehouse", 4),
     ("production_batch", "Запуск партии", "production", 8),
@@ -50,7 +57,10 @@ def seed_departments(db: Session) -> dict[str, uuid.UUID]:
 
 def seed_request_types(db: Session, dept_map: dict[str, uuid.UUID]) -> None:
     for code, name, dept_code, sla in REQUEST_TYPES:
-        if db.scalar(select(RequestType).where(RequestType.code == code)):
+        row = db.scalar(select(RequestType).where(RequestType.code == code))
+        if row:
+            row.name = name
+            row.is_active = True
             continue
         db.add(
             RequestType(
@@ -59,8 +69,13 @@ def seed_request_types(db: Session, dept_map: dict[str, uuid.UUID]) -> None:
                 target_department_id=dept_map.get(dept_code) if dept_code else None,
                 default_sla_hours=sla,
                 form_schema_json={"fields": []},
+                is_active=True,
             )
         )
+    # Отключаем только известные legacy-коды; новые типы, добавленные админом, не трогаем
+    legacy_codes = {code for code, *_ in LEGACY_REQUEST_TYPES}
+    for legacy in db.scalars(select(RequestType).where(RequestType.code.in_(legacy_codes))).all():
+        legacy.is_active = False
 
 
 def seed_sla_rules(db: Session) -> None:

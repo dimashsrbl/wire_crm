@@ -62,10 +62,18 @@ def delete_category(category_id: uuid.UUID, request: Request, db: Session = Depe
     return {"ok": True}
 
 
+@router.get("/shared-owners")
+def list_shared_owners(request: Request, db: Session = Depends(get_db)):
+    user = require_user(request)
+    return ps.list_shared_owners(db, uuid.UUID(user["id"]))
+
+
 @router.get("")
 def list_tasks(
     request: Request,
     db: Session = Depends(get_db),
+    scope: str = Query(default="mine"),
+    owner_id: uuid.UUID | None = None,
     view: str = Query(default="all"),
     kind: str | None = None,
     done: bool | None = None,
@@ -81,6 +89,8 @@ def list_tasks(
     return ps.list_tasks(
         db,
         uuid.UUID(user["id"]),
+        scope=scope,
+        owner_id=owner_id,
         view=view,
         kind=kind,
         done=done,

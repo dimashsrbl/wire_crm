@@ -135,7 +135,7 @@ def test_export_xlsx_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     assert response.headers["content-type"].startswith(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
-    assert "wiretech-requests-" in response.headers["content-disposition"]
+    assert "wireflow-requests-" in response.headers["content-disposition"]
     assert response.content.startswith(b"PK")
     assert called["scope"] == "my-requests"
     assert called["date_mode"] == "period"

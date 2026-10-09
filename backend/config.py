@@ -10,8 +10,18 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
+def _readable_env_file() -> str | None:
+    path = ROOT_DIR / ".env"
+    try:
+        with path.open("r", encoding="utf-8"):
+            pass
+        return str(path)
+    except OSError:
+        return None
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=str(ROOT_DIR / ".env"), extra="ignore")
+    model_config = SettingsConfigDict(env_file=_readable_env_file(), extra="ignore")
 
     wiretech_environment: Literal["development", "test", "production"] = "development"
     wiretech_app_version: str = "1.0.0"
@@ -39,7 +49,7 @@ class Settings(BaseSettings):
     wiretech_max_attachment_mb: int = 50
     wiretech_request_attachment_quota_mb: int = 200
     wiretech_allowed_attachment_extensions: str = (
-        "pdf,png,jpg,jpeg,gif,webp,txt,csv,md,docx,xlsx,pptx,zip"
+        "pdf,png,jpg,jpeg,gif,bmp,tif,tiff,webp,txt,csv,md,rtf,doc,docx,docm,xls,xlsx,xlsm,ppt,pptx,zip"
     )
     wiretech_antivirus_command: str = ""
     wiretech_antivirus_timeout_seconds: int = 30
@@ -51,6 +61,8 @@ class Settings(BaseSettings):
     wiretech_log_backup_count: int = 10
     wiretech_scheduler_status_file: str = "data/scheduler-status.json"
 
+    # Показ даты/времени (Word, Excel, «сегодня»). БД всегда UTC.
+    wiretech_timezone: str = "Asia/Almaty"
     wiretech_work_hours_start: str = "09:00"
     wiretech_work_hours_end: str = "18:00"
     wiretech_sla_check_interval_min: int = 5
@@ -58,6 +70,28 @@ class Settings(BaseSettings):
     wiretech_ai_url: str = "http://127.0.0.1:8000"
     wiretech_integration_secret: str = "change-me-shared-secret"
     wiretech_docs_dir: str = "../aitech/docs"
+
+    # FaceID (микросервис на AI-машине в LAN). Проксируется через CRM-бэкенд.
+    wiretech_face_enabled: bool = True
+    wiretech_face_url: str = "http://192.168.10.133:8000"
+    wiretech_face_secret: str = ""
+    wiretech_face_timeout_seconds: int = 30
+    wiretech_face_token_ttl_seconds: int = 120
+
+    # Email (дублирование уведомлений). From можно менять без правки кода.
+    wiretech_mail_enabled: bool = False
+    wiretech_smtp_host: str = ""
+    wiretech_smtp_port: int = 587
+    wiretech_smtp_user: str = ""
+    wiretech_smtp_password: str = ""
+    wiretech_smtp_tls: bool = True
+    wiretech_smtp_ssl: bool = False
+    wiretech_smtp_timeout_seconds: int = 30
+    wiretech_mail_from: str = ""
+    wiretech_mail_reply_to: str = ""
+    wiretech_public_base_url: str = ""
+    # Типы уведомлений, которые НЕ дублируем на почту (через запятую)
+    wiretech_mail_skip_types: str = "chat.message"
 
     @model_validator(mode="after")
     def validate_runtime_safety(self) -> "Settings":

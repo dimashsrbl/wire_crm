@@ -25,6 +25,8 @@ def test_completion_surfaces_are_wired_to_actual_api_routes() -> None:
         "/api/admin/sla",
         "/api/audit/export.csv",
         "/api/chats/channels/dm",
+        "/api/chats/dm-candidates",
+        "/api/users/directory",
     ]
     for route in expected:
         assert route in APP

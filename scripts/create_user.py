@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Создать пользователя WireTech CRM")
+    parser = argparse.ArgumentParser(description="Создать пользователя WireFlow")
     parser.add_argument("login")
     parser.add_argument("password")
     parser.add_argument("--name", default="")

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -13,13 +13,29 @@ from backend.models.orm import Department, Request as RequestModel, User
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
 
-@router.get("/summary")
-def summary(request: Request, db: Session = Depends(get_db), period: str = "30d"):
+def _require_management(request: Request) -> dict:
     user = require_user(request)
     if not is_management(user):
-        return {"error": "forbidden"}
+        raise HTTPException(status_code=403, detail="Недостаточно прав")
+    return user
 
-    days = int(period.replace("d", "")) if period.endswith("d") else 30
+
+def _period_days(period: str) -> int:
+    if period.endswith("d") and period[:-1].isdigit():
+        days = int(period[:-1])
+        if 1 <= days <= 365:
+            return days
+    raise HTTPException(status_code=400, detail="Период должен быть в формате Nd (1–365)")
+
+
+@router.get("/summary")
+def summary(
+    request: Request,
+    db: Session = Depends(get_db),
+    period: str = Query("30d", min_length=2, max_length=8),
+):
+    _require_management(request)
+    days = _period_days(period)
     since = datetime.now(timezone.utc) - timedelta(days=days)
 
     total_open = db.scalar(
@@ -46,9 +62,7 @@ def summary(request: Request, db: Session = Depends(get_db), period: str = "30d"
 
 @router.get("/by-department")
 def by_department(request: Request, db: Session = Depends(get_db)):
-    user = require_user(request)
-    if not is_management(user):
-        return {"error": "forbidden"}
+    _require_management(request)
 
     depts = db.scalars(select(Department)).all()
     result = []
@@ -84,9 +98,7 @@ def by_department(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/overdue-list")
 def overdue_list(request: Request, db: Session = Depends(get_db)):
-    user = require_user(request)
-    if not is_management(user):
-        return {"error": "forbidden"}
+    _require_management(request)
 
     rows = db.scalars(
         select(RequestModel).where(RequestModel.overdue.is_(True), RequestModel.status.notin_(["closed", "rejected"]))
@@ -105,9 +117,7 @@ def overdue_list(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/bottlenecks")
 def bottlenecks(request: Request, db: Session = Depends(get_db)):
-    user = require_user(request)
-    if not is_management(user):
-        return {"error": "forbidden"}
+    _require_management(request)
 
     statuses = ["submitted", "accepted", "assigned", "in_progress", "review", "completed"]
     result = []
@@ -120,9 +130,7 @@ def bottlenecks(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/assignee-load")
 def assignee_load(request: Request, db: Session = Depends(get_db)):
-    user = require_user(request)
-    if not is_management(user):
-        return {"error": "forbidden"}
+    _require_management(request)
 
     rows = db.scalars(
         select(RequestModel).where(

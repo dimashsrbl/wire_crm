@@ -1,11 +1,11 @@
-# WireTech CRM / TaskFlow
+# WireFlow
 
-On-premise CRM для WireTech: заявки, согласования, SLA, чаты, audit, интеграция с AI Platform.
+On-premise система для WireTech: заявки, согласования, SLA, чаты, audit, интеграция с AI Platform.
 
 ## Стек
 
 - **Backend:** FastAPI, SQLAlchemy, PostgreSQL
-- **Frontend:** HTML + Tailwind CDN + vanilla JS
+- **Frontend:** HTML + CSS + vanilla JS
 - **Фон:** APScheduler (SLA worker), WebSocket (чаты)
 
 ## Быстрый старт (development)
@@ -33,7 +33,7 @@ CREATE DATABASE wiretech_crm OWNER wiretech;
 ### Запуск приложения
 
 ```powershell
-cd C:\Users\adminwt\Desktop\Dimash\wiretech-crm
+cd C:\Apps\WireTechCRM
 
 # Виртуальное окружение
 py -m venv .venv

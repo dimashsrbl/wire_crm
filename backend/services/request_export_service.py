@@ -15,18 +15,22 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend.access import can_view_request, is_head_of_department
 from backend.models.orm import Department, Request, RequestType, RequestWatcher, User
+from backend.timeutil import app_tz
 
 DateField = Literal["created_at", "due_at", "closed_at", "updated_at"]
 DateMode = Literal["all", "today", "day", "period"]
 InboxScope = Literal[
     "all",
     "assigned",
+    "in-progress",
+    "revision",
     "department",
     "to-accept",
     "to-review",
     "my-requests",
     "overdue",
     "escalated",
+    "pr",
 ]
 
 STATUS_LABELS = {
@@ -46,6 +50,7 @@ PRIORITY_LABELS = {
     "normal": "Обычный",
     "high": "Высокий",
     "urgent": "Срочный",
+    "critical": "Критический",
 }
 SCOPE_LABELS = {
     "department": "Отдел",
@@ -91,10 +96,6 @@ EXPORT_HEADERS = [
 MAX_EXPORT_ROWS = 10_000
 
 
-def _local_tz():
-    return datetime.now().astimezone().tzinfo or timezone.utc
-
-
 def resolve_export_range(
     *,
     date_mode: DateMode,
@@ -105,7 +106,7 @@ def resolve_export_range(
     if date_mode == "all":
         return None, None
 
-    tz = _local_tz()
+    tz = app_tz()
 
     if date_mode == "today":
         day = datetime.now(tz).date()
@@ -132,77 +133,54 @@ def resolve_export_range(
 
 def apply_visibility_scope(query, user: dict[str, Any]):
     """Ограничивает выборку заявками, которые пользователь реально может видеть."""
-    role = user.get("role")
-    if role in {"management", "admin"}:
-        return query
-    uid = uuid.UUID(user["id"])
-    watcher_ids = select(RequestWatcher.request_id).where(RequestWatcher.user_id == uid)
-    if role == "employee":
-        dept_filter = []
-        if user.get("department_id"):
-            dept = uuid.UUID(user["department_id"])
-            dept_filter.append(
-                (Request.assignment_scope == "department") & (Request.target_department_id == dept)
-            )
-        return query.where(
-            or_(
-                Request.initiator_id == uid,
-                Request.assignee_id == uid,
-                Request.head_id == uid,
-                Request.id.in_(watcher_ids),
-                *dept_filter,
-            )
-        )
-    if role == "head" and user.get("department_id"):
-        dept = uuid.UUID(user["department_id"])
-        return query.where(
-            or_(
-                Request.target_department_id == dept,
-                Request.initiator_id == uid,
-                Request.assignee_id == uid,
-                Request.head_id == uid,
-                Request.id.in_(watcher_ids),
-            )
-        )
-    return query.where(
-        or_(
-            Request.initiator_id == uid,
-            Request.assignee_id == uid,
-            Request.head_id == uid,
-            Request.id.in_(watcher_ids),
-        )
-    )
+    from backend.access import apply_request_visibility
+
+    return apply_request_visibility(query, user)
 
 
 def apply_inbox_scope(db: Session, query, user: dict[str, Any], scope: InboxScope):
     uid = uuid.UUID(user["id"])
     role = user.get("role")
+    is_mgmt = role in {"admin", "management"}
 
-    if scope == "all":
+    if scope in {"all", "pr"}:
+        # PR-вкладка в Excel заявок = все доступные обычные заявки
         return apply_visibility_scope(query, user)
     if scope == "assigned":
-        return query.where(
-            Request.assignee_id == uid,
-            Request.status.in_(["assigned", "in_progress", "revision"]),
-        )
+        q = query.where(Request.status == "assigned")
+        if not is_mgmt:
+            q = q.where(Request.assignee_id == uid)
+        return q
+    if scope == "in-progress":
+        q = query.where(Request.status == "in_progress")
+        if not is_mgmt:
+            q = q.where(Request.assignee_id == uid)
+        return q
+    if scope == "revision":
+        q = query.where(Request.status == "revision")
+        if not is_mgmt:
+            q = q.where(Request.assignee_id == uid)
+        return q
     if scope == "department":
+        if is_mgmt:
+            return query.where(Request.status.notin_(["closed", "rejected", "draft"]))
         if not user.get("department_id"):
             return query.where(false())
         dept = uuid.UUID(user["department_id"])
         return query.where(
-            Request.assignment_scope == "department",
             Request.target_department_id == dept,
             Request.status.notin_(["closed", "rejected", "draft"]),
         )
     if scope in {"to-accept", "to-review"}:
         status = "submitted" if scope == "to-accept" else "review"
         query = query.where(Request.status == status)
-        if role != "admin" and user.get("department_id"):
+        if is_mgmt:
+            return query
+        if user.get("department_id"):
             dept = uuid.UUID(user["department_id"])
             if is_head_of_department(db, uid, dept) or role == "head":
                 return query.where(Request.target_department_id == dept)
-            return query.where(false())
-        return query
+        return query.where(false())
     if scope == "my-requests":
         return query.where(Request.initiator_id == uid)
     if scope == "overdue":
@@ -215,7 +193,7 @@ def apply_inbox_scope(db: Session, query, user: dict[str, Any], scope: InboxScop
 def _format_dt(value: datetime | None) -> str:
     if not value:
         return ""
-    local = value.astimezone(_local_tz()) if value.tzinfo else value.replace(tzinfo=timezone.utc).astimezone(_local_tz())
+    local = value.astimezone(app_tz()) if value.tzinfo else value.replace(tzinfo=timezone.utc).astimezone(app_tz())
     return local.strftime("%d.%m.%Y %H:%M")
 
 

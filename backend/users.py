@@ -13,7 +13,8 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from backend.config import get_settings
-from backend.models.orm import SessionToken, User
+from backend.user_names import compose_display_name, user_name_fields
+from backend.models.orm import SessionToken, StaffPosition, User
 
 PBKDF2_ITERATIONS = 120_000
 VALID_ROLES = {"employee", "head", "management", "admin"}
@@ -77,15 +78,22 @@ def avatar_url_for(user: User | None) -> str | None:
 
 
 def user_to_dict(user: User, include_department: bool = True) -> dict[str, Any]:
+    names = user_name_fields(user)
     data: dict[str, Any] = {
         "id": str(user.id),
         "login": user.login,
         "display_name": user.display_name,
+        "first_name": names["first_name"],
+        "last_name": names["last_name"],
+        "short_name": names["short_name"],
         "role": user.role,
-        "department_id": str(user.department_id) if user.department_id else None,
+        "department_id": str(user.department_id) if getattr(user, "department_id", None) else None,
+        "position_id": str(user.position_id) if getattr(user, "position_id", None) else None,
         "is_active": user.is_active,
         "job_title": user.job_title or None,
         "bio": user.bio or None,
+        "email": getattr(user, "email", None) or None,
+        "email_notifications": bool(getattr(user, "email_notifications", True)),
         "avatar_url": avatar_url_for(user),
         "created_at": user.created_at.isoformat() if user.created_at else None,
     }
@@ -107,16 +115,21 @@ def get_user_by_id(db: Session, user_id: uuid.UUID | str) -> User | None:
     return db.get(User, user_id)
 
 
+def hash_session_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def create_session(db: Session, user_id: uuid.UUID) -> str:
     token = secrets.token_urlsafe(48)
     expires = datetime.now(timezone.utc) + timedelta(hours=get_settings().wiretech_session_hours)
-    db.add(SessionToken(token=token, user_id=user_id, expires_at=expires))
+    db.add(SessionToken(token=hash_session_token(token), user_id=user_id, expires_at=expires))
     db.commit()
     return token
 
 
 def delete_session(db: Session, token: str) -> None:
-    row = db.get(SessionToken, token)
+    digest = hash_session_token(token)
+    row = db.get(SessionToken, digest) or db.get(SessionToken, token)
     if row:
         db.delete(row)
         db.commit()
@@ -130,7 +143,8 @@ def revoke_user_sessions(db: Session, user_id: uuid.UUID) -> int:
 def revoke_user_sessions_except(db: Session, user_id: uuid.UUID, keep_token: str = "") -> int:
     stmt = delete(SessionToken).where(SessionToken.user_id == user_id)
     if keep_token:
-        stmt = stmt.where(SessionToken.token != keep_token)
+        keep_values = {keep_token, hash_session_token(keep_token)}
+        stmt = stmt.where(SessionToken.token.notin_(keep_values))
     result = db.execute(stmt)
     return result.rowcount or 0
 
@@ -144,9 +158,26 @@ def cleanup_expired_sessions(db: Session) -> int:
 def get_user_by_token(db: Session, token: str) -> User | None:
     if not token:
         return None
-    row = db.get(SessionToken, token)
-    if not row:
-        return None
+    digest = hash_session_token(token)
+    row = db.get(SessionToken, digest)
+    if row is None:
+        # Temporary compatibility for sessions created before hashing.
+        legacy = db.get(SessionToken, token)
+        if legacy is None:
+            return None
+        db.delete(legacy)
+        db.flush()
+        db.add(
+            SessionToken(
+                token=digest,
+                user_id=legacy.user_id,
+                expires_at=legacy.expires_at,
+            )
+        )
+        db.commit()
+        row = db.get(SessionToken, digest)
+        if row is None:
+            return None
     if row.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
         db.delete(row)
         db.commit()
@@ -169,14 +200,39 @@ def authenticate(db: Session, login: str, password: str) -> User | None:
     return user
 
 
+def resolve_position(
+    db: Session,
+    *,
+    position_id: uuid.UUID | None,
+    department_id: uuid.UUID | None,
+    job_title: str | None = None,
+) -> tuple[uuid.UUID | None, str | None]:
+    """Validate staff position against department; return (position_id, job_title)."""
+    if position_id is None:
+        title = (job_title or "").strip()[:128] or None
+        return None, title
+    pos = db.get(StaffPosition, position_id)
+    if not pos or not pos.is_active:
+        raise ValueError("Должность не найдена или отключена")
+    if department_id is not None and pos.department_id != department_id:
+        raise ValueError("Должность не принадлежит выбранному отделу")
+    return pos.id, pos.title
+
+
 def create_user(
     db: Session,
     *,
     login: str,
     password: str,
     display_name: str | None = None,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    job_title: str | None = None,
     role: str = "employee",
     department_id: uuid.UUID | None = None,
+    position_id: uuid.UUID | None = None,
+    email: str | None = None,
+    email_notifications: bool = True,
 ) -> User:
     login_norm = login.strip().lower()
     if not login_norm or not password:
@@ -186,12 +242,38 @@ def create_user(
     if get_user_by_login(db, login_norm):
         raise ValueError(f"Пользователь {login_norm} уже существует")
 
+    from backend.services.mail_service import normalize_email
+
+    email_norm = normalize_email(email) if email is not None else None
+    if email_norm:
+        exists = db.scalar(
+            select(User).where(func.lower(User.email) == email_norm)
+        )
+        if exists:
+            raise ValueError(f"Email {email_norm} уже используется")
+
+    first = (first_name or "").strip() or None
+    last = (last_name or "").strip() or None
+    full_name = compose_display_name(first, last, fallback=(display_name or login_norm).strip())
+    resolved_position_id, title = resolve_position(
+        db,
+        position_id=position_id,
+        department_id=department_id,
+        job_title=job_title,
+    )
+
     user = User(
         login=login_norm,
         password_hash=hash_password(password),
-        display_name=(display_name or login_norm).strip(),
+        display_name=full_name,
+        first_name=first,
+        last_name=last,
+        job_title=title,
         role=role,
         department_id=department_id,
+        position_id=resolved_position_id,
+        email=email_norm,
+        email_notifications=bool(email_notifications),
     )
     db.add(user)
     db.commit()

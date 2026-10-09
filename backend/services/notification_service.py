@@ -29,7 +29,54 @@ def notify(
     )
     db.add(n)
     db.flush()
+    _queue_email_copy(
+        db,
+        user_id=user_id,
+        ntype=ntype,
+        title=title,
+        body=body,
+        entity_type=entity_type,
+        entity_id=entity_id,
+    )
     return n
+
+
+def _queue_email_copy(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    ntype: str,
+    title: str,
+    body: str,
+    entity_type: str | None,
+    entity_id: str | None,
+) -> None:
+    try:
+        from backend.models.orm import User
+        from backend.services.mail_service import queue_notification_email
+
+        user = db.get(User, user_id)
+        if not user or not user.is_active:
+            return
+        if getattr(user, "email_notifications", True) is False:
+            return
+        email = (getattr(user, "email", None) or "").strip()
+        if not email:
+            return
+        queue_notification_email(
+            db,
+            to_addr=email,
+            title=title,
+            body=body or "",
+            ntype=ntype,
+            entity_type=entity_type,
+            entity_id=entity_id,
+        )
+    except Exception:
+        # Почта не должна ломать бизнес-операцию
+        import logging
+
+        logging.getLogger("wiretech.mail").exception("queue email failed for user=%s", user_id)
 
 
 def notify_many(db: Session, user_ids: list[uuid.UUID], **kwargs: Any) -> None:

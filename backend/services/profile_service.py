@@ -8,9 +8,12 @@ from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.models.orm import User
+from backend.user_names import apply_user_names
+from backend.upload_security import remove_file, save_validated_upload
 from backend.users import hash_password, verify_password
 
 ALLOWED_AVATAR_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+ALLOWED_AVATAR_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 
 def avatar_url_for(user: User | None) -> str | None:
@@ -20,40 +23,66 @@ def avatar_url_for(user: User | None) -> str | None:
 
 
 def profile_card_dict(user: User) -> dict[str, Any]:
+    from backend.users import user_to_dict
+
     dept = user.department
-    return {
-        "id": str(user.id),
-        "display_name": user.display_name,
-        "job_title": user.job_title or None,
-        "bio": user.bio or None,
-        "role": user.role,
-        "department_id": str(user.department_id) if user.department_id else None,
-        "department_name": dept.name if dept else None,
-        "avatar_url": avatar_url_for(user),
-    }
+    data = user_to_dict(user, include_department=False)
+    data["department_name"] = dept.name if dept else None
+    return data
+
+
+def _apply_name_fields(
+    user: User,
+    *,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    display_name: str | None = None,
+) -> None:
+    try:
+        apply_user_names(user, first_name=first_name, last_name=last_name, display_name=display_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def update_own_profile(
     db: Session,
     user: User,
     *,
+    first_name: str | None = None,
+    last_name: str | None = None,
     display_name: str | None = None,
     job_title: str | None = None,
     bio: str | None = None,
+    email: str | None = None,
+    email_notifications: bool | None = None,
 ) -> User:
-    if display_name is not None:
-        name = display_name.strip()
-        if not name:
-            raise HTTPException(status_code=400, detail="Укажите ФИО")
-        if len(name) > 128:
-            raise HTTPException(status_code=400, detail="ФИО слишком длинное")
-        user.display_name = name
+    from sqlalchemy import func, select
+
+    from backend.services.mail_service import normalize_email
+
+    _apply_name_fields(
+        user,
+        first_name=first_name,
+        last_name=last_name,
+        display_name=display_name,
+    )
     if job_title is not None:
         title = job_title.strip()
         user.job_title = title[:128] if title else None
     if bio is not None:
         text = bio.strip()
         user.bio = text[:2000] if text else None
+    if email is not None:
+        email_norm = normalize_email(email) if email.strip() else None
+        if email_norm:
+            other = db.scalar(
+                select(User).where(func.lower(User.email) == email_norm, User.id != user.id)
+            )
+            if other:
+                raise HTTPException(status_code=400, detail="Этот email уже используется")
+        user.email = email_norm
+    if email_notifications is not None:
+        user.email_notifications = bool(email_notifications)
     db.commit()
     db.refresh(user)
     return user
@@ -65,31 +94,24 @@ def save_avatar(db: Session, user: User, file: UploadFile) -> User:
     if mime not in ALLOWED_AVATAR_MIMES:
         raise HTTPException(status_code=400, detail="Допустимы изображения JPEG, PNG, WebP или GIF")
 
-    ext_map = {
-        "image/jpeg": ".jpg",
-        "image/png": ".png",
-        "image/webp": ".webp",
-        "image/gif": ".gif",
-    }
-    ext = ext_map.get(mime, ".img")
     max_bytes = settings.wiretech_max_avatar_mb * 1024 * 1024
     dest_dir = settings.avatars_path
+    path, _name, _mime, _size = save_validated_upload(file, dest_dir, max_bytes=max_bytes)
+    if path.suffix.lower() not in ALLOWED_AVATAR_EXTS:
+        remove_file(path)
+        raise HTTPException(status_code=415, detail="Допустимы изображения JPEG, PNG, WebP или GIF")
+
+    ext = ".jpg" if path.suffix.lower() == ".jpeg" else path.suffix.lower()
     stored_name = f"{user.id.hex}{ext}"
-    dest_path = dest_dir / stored_name
+    final_path = dest_dir / stored_name
+    if final_path.exists() and final_path != path:
+        remove_file(final_path)
+    path.replace(final_path)
 
     if user.avatar_path:
         old = dest_dir / Path(user.avatar_path).name
-        if old.exists() and old != dest_path:
-            old.unlink(missing_ok=True)
-
-    size = 0
-    with dest_path.open("wb") as out:
-        while chunk := file.file.read(256 * 1024):
-            size += len(chunk)
-            if size > max_bytes:
-                dest_path.unlink(missing_ok=True)
-                raise HTTPException(status_code=413, detail="Аватар слишком большой")
-            out.write(chunk)
+        if old.exists() and old != final_path:
+            remove_file(old)
 
     user.avatar_path = stored_name
     db.commit()
@@ -115,9 +137,9 @@ def change_own_password(
 
 
 def get_avatar_file_path(user: User) -> Path | None:
-    if not user or not user.avatar_path:
+    if not user.avatar_path:
         return None
-    path = get_settings().avatars_path / user.avatar_path
+    path = get_settings().avatars_path / Path(user.avatar_path).name
     if not path.is_file():
         return None
     return path

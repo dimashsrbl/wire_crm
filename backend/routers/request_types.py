@@ -16,6 +16,41 @@ from backend.schemas.api import RequestTypeCreate, RequestTypeUpdate
 router = APIRouter(prefix="/api/request-types", tags=["request-types"])
 
 
+def _ensure_other_type(db: Session) -> RequestType:
+    other = db.scalar(select(RequestType).where(RequestType.code == "other"))
+    if not other:
+        other = RequestType(
+            code="other",
+            name="Другое",
+            target_department_id=None,
+            default_sla_hours=24,
+            form_schema_json={"fields": []},
+            is_active=True,
+        )
+        db.add(other)
+        db.flush()
+    other.name = "Другое"
+    other.is_active = True
+    # Отключаем только известные legacy-типы; новые, добавленные позже, не трогаем
+    legacy_codes = {
+        "warehouse_issue",
+        "warehouse_receive",
+        "production_batch",
+        "otk_nonconform",
+        "design_change",
+        "tech_process",
+        "procurement",
+        "invoice",
+        "project_status",
+        "cross_dept",
+    }
+    for legacy in db.scalars(select(RequestType).where(RequestType.code.in_(legacy_codes))).all():
+        legacy.is_active = False
+    db.commit()
+    db.refresh(other)
+    return other
+
+
 def _type_dict(rt: RequestType, db: Session | None = None) -> dict:
     dept_name = None
     if rt.target_department_id and db:
@@ -37,14 +72,18 @@ def _type_dict(rt: RequestType, db: Session | None = None) -> dict:
 @router.get("")
 def list_types(request: Request, db: Session = Depends(get_db)):
     require_user(request)
-    rows = db.scalars(select(RequestType).where(RequestType.is_active.is_(True)).order_by(RequestType.name)).all()
-    return [_type_dict(r, db) for r in rows]
+    other = _ensure_other_type(db)
+    return [_type_dict(other, db)]
 
 
 @router.get("/all")
 def list_all_types(request: Request, db: Session = Depends(get_db)):
+    """Админский список: только активные типы (сейчас — «Другое»; остальные можно добавить позже)."""
     require_admin(request)
-    rows = db.scalars(select(RequestType).order_by(RequestType.is_active.desc(), RequestType.name)).all()
+    _ensure_other_type(db)
+    rows = db.scalars(
+        select(RequestType).where(RequestType.is_active.is_(True)).order_by(RequestType.name)
+    ).all()
     return [_type_dict(r, db) for r in rows]
 
 

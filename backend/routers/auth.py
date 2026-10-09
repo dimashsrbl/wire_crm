@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import secrets
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
 from backend.audit import log_audit
-from backend.auth import CSRF_COOKIE, SESSION_COOKIE, require_user
+from backend.auth import CSRF_COOKIE, SESSION_COOKIE, require_admin, require_user
 from backend.config import get_settings
 from backend.db import get_db
 from backend.login_security import login_key, login_limiter
-from backend.schemas.api import LoginRequest
+from backend.schemas.api import LoginLockoutClear, LoginRequest
 from backend.users import authenticate, create_session, delete_session, user_to_dict
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -37,6 +38,134 @@ def _set_auth_cookies(response: Response, token: str, csrf_token: str) -> None:
         samesite="lax",
         path="/",
     )
+
+
+def _enrich_user_flags(db: Session, data: dict) -> dict:
+    try:
+        from backend.services import pr_payment_service as pps
+
+        uid = uuid.UUID(data["id"])
+        data["is_accountant"] = pps.is_accountant_user(db, uid)
+        data["is_office_manager"] = pps.is_office_manager_user(db, uid)
+    except Exception:
+        data["is_accountant"] = False
+        data["is_office_manager"] = False
+    try:
+        from backend.access import is_workshop_head
+
+        data["is_workshop_head"] = is_workshop_head(db, data)
+    except Exception:
+        data["is_workshop_head"] = False
+    try:
+        from backend.services import ncr_service as ncr_svc
+
+        uid = uuid.UUID(data["id"])
+        data["is_otk"] = ncr_svc.is_otk_user_id(db, uid)
+        data["can_ncr"] = ncr_svc.can_access_ncr_nav(db, data)
+        data["can_create_ncr"] = ncr_svc.can_create_ncr(db, data)
+    except Exception:
+        data["is_otk"] = False
+        data["can_ncr"] = False
+        data["can_create_ncr"] = False
+    try:
+        from backend.services import bom_service as bom_svc
+
+        data["can_bom"] = bom_svc.can_access_bom(data, db)
+        data["is_project_manager"] = bom_svc.is_project_manager_user(data)
+    except Exception:
+        data["can_bom"] = data.get("role") in {"admin", "management"}
+        data["is_project_manager"] = False
+    try:
+        from backend.services import mr_service as mr_svc
+
+        data["can_mr"] = mr_svc.can_access_mr_nav(db, data)
+        data["can_create_mr"] = mr_svc.can_create_mr(db, data)
+    except Exception:
+        data["can_mr"] = False
+        data["can_create_mr"] = False
+    try:
+        from backend.services import dr_service as dr_svc
+
+        data["can_dr"] = dr_svc.can_access_dr(db, data)
+        data["can_create_dr"] = dr_svc.can_create_dr(db, data)
+    except Exception:
+        data["can_dr"] = False
+        data["can_create_dr"] = False
+    try:
+        from backend.services import dwg_service as dwg_svc
+
+        data["can_dwg"] = dwg_svc.can_access_dwg(db, data)
+        data["can_create_dwg"] = dwg_svc.can_create_dwg(db, data)
+    except Exception:
+        data["can_dwg"] = False
+        data["can_create_dwg"] = False
+    try:
+        from backend.services import redline_service as rl_svc
+
+        data["can_redline"] = rl_svc.can_access_redline(db, data)
+        data["can_create_redline"] = rl_svc.can_create_redline(db, data)
+    except Exception:
+        data["can_redline"] = bool(data.get("id"))
+        data["can_create_redline"] = False
+    try:
+        from backend.services import rw_service as rw_svc
+
+        data["can_rw"] = rw_svc.can_access_rw(db, data)
+        data["can_create_rw"] = rw_svc.can_create_rw(db, data)
+    except Exception:
+        data["can_rw"] = False
+        data["can_create_rw"] = False
+    try:
+        from backend.services import wh_service as wh_svc
+
+        data["can_wh"] = wh_svc.can_access_wh_nav(db, data)
+    except Exception:
+        data["can_wh"] = False
+    try:
+        from backend.services import ts_service as ts_svc
+
+        data["can_ts"] = ts_svc.can_access_ts(db, data)
+        data["can_manage_ts"] = ts_svc.can_manage_ts(data)
+        data["can_view_all_ts"] = ts_svc.can_view_all_ts(data)
+    except Exception:
+        data["can_ts"] = bool(data.get("id"))
+        data["can_manage_ts"] = data.get("role") == "admin"
+        data["can_view_all_ts"] = data.get("role") in {"admin", "management"}
+    try:
+        from backend.access import headed_department_ids
+
+        uid = uuid.UUID(data["id"])
+        headed = headed_department_ids(db, uid)
+        data["headed_department_ids"] = [str(x) for x in headed]
+        data["is_department_head"] = bool(headed) or (
+            data.get("role") == "head" and bool(data.get("department_id"))
+        )
+        data["can_department_workload"] = data.get("role") in {"admin", "management"} or data["is_department_head"]
+    except Exception:
+        data["headed_department_ids"] = []
+        data["is_department_head"] = False
+        data["can_department_workload"] = data.get("role") in {"admin", "management"}
+    try:
+        from backend.services import pr_service as prs
+        from backend.services import pr_register_service as preg
+
+        uid = uuid.UUID(data["id"])
+        data["is_procurement"] = prs.is_procurement_user_id(db, uid)
+        data["can_pr_register"] = preg.can_access_pr_register(db, data)
+        from backend.services import ncr_register_service as ncr_reg
+
+        data["can_ncr_register"] = ncr_reg.can_access_ncr_register(db, data)
+        data["can_edit_ncr_register"] = ncr_reg.can_edit_ncr_register(db, data)
+        from backend.services import rw_register_service as rreg
+
+        data["can_rw_register"] = rreg.can_access_rw_register(db, data)
+    except Exception:
+        data["is_procurement"] = False
+        data["can_pr_register"] = data.get("role") in {"admin", "management"}
+        data["can_ncr_register"] = True
+        data["can_edit_ncr_register"] = data.get("role") in {"admin", "management"} or bool(data.get("is_otk"))
+        data["can_rw_register"] = data.get("role") in {"admin", "management"}
+    return data
 
 
 @router.post("/login")
@@ -81,7 +210,7 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
     return {
         "token": token,  # Compatibility for temporary Bearer API clients.
         "csrf_token": csrf_token,
-        "user": user_to_dict(user),
+        "user": _enrich_user_flags(db, user_to_dict(user)),
     }
 
 
@@ -97,7 +226,7 @@ def me(request: Request, response: Response, db: Session = Depends(get_db)):
         csrf_token = secrets.token_urlsafe(32)
         _set_auth_cookies(response, request.state.auth_token, csrf_token)
         response.headers["X-CSRF-Token"] = csrf_token
-    return user_to_dict(user)
+    return _enrich_user_flags(db, user_to_dict(user))
 
 
 @router.post("/logout")
@@ -108,3 +237,32 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     response.delete_cookie(SESSION_COOKIE, path="/")
     response.delete_cookie(CSRF_COOKIE, path="/")
     return {"ok": True}
+
+
+@router.get("/lockouts")
+def list_login_lockouts(request: Request):
+    require_admin(request)
+    return {"items": login_limiter.snapshot()}
+
+
+@router.post("/lockouts/clear")
+def clear_login_lockouts(body: LoginLockoutClear, request: Request, db: Session = Depends(get_db)):
+    actor = require_admin(request)
+    login = (body.login or "").strip()
+    if login:
+        cleared = login_limiter.clear_for_login(login)
+        scope = login
+    else:
+        cleared = login_limiter.clear_all()
+        scope = "all"
+    log_audit(
+        db,
+        request=request,
+        actor=actor,
+        action="auth.lockout_cleared",
+        entity_type="user",
+        entity_id=scope,
+        meta={"cleared": cleared},
+    )
+    db.commit()
+    return {"ok": True, "cleared": cleared, "scope": scope}

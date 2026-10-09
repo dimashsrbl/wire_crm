@@ -18,7 +18,7 @@ ROLE_TRANSITIONS: dict[tuple[str, str], set[str]] = {
     ("draft", "assigned"): {"initiator"},
     ("submitted", "accepted"): {"head"},
     ("submitted", "rejected"): {"head"},
-    ("submitted", "assigned"): {"department_member"},
+    ("submitted", "assigned"): {"head"},
     ("accepted", "assigned"): {"head"},
     ("accepted", "rejected"): {"head"},
     ("assigned", "in_progress"): {"assignee"},

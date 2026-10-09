@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import mimetypes
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from backend.auth import require_user
 from backend.db import get_db
 from backend.schemas.api import (
+    PlanBlockCreate,
+    PlanBlockUpdate,
+    ProjectChecklistCommentCreate,
+    ProjectChecklistItemCreate,
+    ProjectChecklistItemUpdate,
     ProjectCommentCreate,
     ProjectCreate,
     ProjectDepartmentCreate,
@@ -23,7 +30,9 @@ from backend.schemas.api import (
     ProjectTaskUpdate,
     ProjectUpdate,
 )
+from backend.services import project_checklist_service as pcs
 from backend.services import project_service as ps
+from backend.upload_security import safe_filename
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -364,9 +373,10 @@ def get_project_feed(
     db: Session = Depends(get_db),
     limit: int = Query(default=50, ge=1, le=200),
     activity_limit: int = Query(default=30, ge=1, le=100),
+    q: str | None = Query(default=None, max_length=200),
 ):
     user = require_user(request)
-    return ps.get_project_feed(db, user, project_id, limit=limit, activity_limit=activity_limit)
+    return ps.get_project_feed(db, user, project_id, limit=limit, activity_limit=activity_limit, q=q)
 
 
 @router.get("/{project_id}/comments")
@@ -376,9 +386,10 @@ def list_project_comments(
     db: Session = Depends(get_db),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    q: str | None = Query(default=None, max_length=200),
 ):
     user = require_user(request)
-    return ps.list_feed_posts(db, user, project_id, limit=limit, offset=offset)
+    return ps.list_feed_posts(db, user, project_id, limit=limit, offset=offset, q=q)
 
 
 @router.post("/{project_id}/comments")
@@ -403,6 +414,18 @@ def list_post_replies(
     return ps.list_post_replies(db, user, project_id, comment_id)
 
 
+@router.get("/{project_id}/comments/{comment_id}/thread")
+def get_feed_thread(
+    project_id: uuid.UUID,
+    comment_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Полная история обсуждения поста (для модалки)."""
+    user = require_user(request)
+    return ps.get_feed_post(db, user, project_id, comment_id)
+
+
 @router.post("/{project_id}/comments/{comment_id}/replies")
 def add_post_reply(
     project_id: uuid.UUID,
@@ -415,6 +438,44 @@ def add_post_reply(
     return ps.add_post_reply(db, user, project_id, comment_id, body.body)
 
 
+@router.post("/{project_id}/comments/{comment_id}/attachments")
+async def upload_comment_attachments(
+    project_id: uuid.UUID,
+    comment_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    files: list[UploadFile] = File(...),
+):
+    user = require_user(request)
+    return ps.upload_comment_attachments(db, user, project_id, comment_id, files)
+
+
+@router.get("/{project_id}/comments/{comment_id}/attachments/{attachment_id}")
+def download_comment_attachment(
+    project_id: uuid.UUID,
+    comment_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    path, filename = ps.get_comment_attachment(db, user, project_id, comment_id, attachment_id)
+    mime, _ = mimetypes.guess_type(filename)
+    return FileResponse(path, media_type=mime or "application/octet-stream", filename=safe_filename(filename))
+
+
+@router.delete("/{project_id}/comments/{comment_id}/attachments/{attachment_id}")
+def delete_comment_attachment(
+    project_id: uuid.UUID,
+    comment_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return ps.delete_comment_attachment(db, user, project_id, comment_id, attachment_id)
+
+
 @router.get("/{project_id}/activity")
 def list_activity(
     project_id: uuid.UUID,
@@ -424,4 +485,151 @@ def list_activity(
 ):
     user = require_user(request)
     return ps.list_activity(db, user, project_id, limit=limit)
+
+
+@router.get("/{project_id}/plan")
+def list_plan(project_id: uuid.UUID, request: Request, db: Session = Depends(get_db)):
+    user = require_user(request)
+    return pcs.list_plan(db, user, project_id)
+
+
+@router.post("/{project_id}/plan/blocks")
+def create_plan_block(
+    project_id: uuid.UUID,
+    body: PlanBlockCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return pcs.create_block(
+        db,
+        user,
+        project_id,
+        title=body.title,
+        description=body.description,
+        color=body.color,
+    )
+
+
+@router.patch("/{project_id}/plan/blocks/{block_id}")
+def update_plan_block(
+    project_id: uuid.UUID,
+    block_id: uuid.UUID,
+    body: PlanBlockUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return pcs.update_block(db, user, project_id, block_id, body.model_dump(exclude_unset=True))
+
+
+@router.delete("/{project_id}/plan/blocks/{block_id}")
+def delete_plan_block(
+    project_id: uuid.UUID,
+    block_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return pcs.delete_block(db, user, project_id, block_id)
+
+
+@router.get("/{project_id}/checklist")
+def list_checklist(project_id: uuid.UUID, request: Request, db: Session = Depends(get_db)):
+    user = require_user(request)
+    return pcs.list_checklist(db, user, project_id)
+
+
+@router.post("/{project_id}/checklist")
+def create_checklist_item(
+    project_id: uuid.UUID,
+    body: ProjectChecklistItemCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return pcs.create_item(
+        db,
+        user,
+        project_id,
+        title=body.title,
+        description=body.description,
+        parent_id=body.parent_id,
+        assignee_id=body.assignee_id,
+        block_id=body.block_id,
+    )
+
+
+@router.patch("/{project_id}/checklist/{item_id}")
+def update_checklist_item(
+    project_id: uuid.UUID,
+    item_id: uuid.UUID,
+    body: ProjectChecklistItemUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    payload = body.model_dump(exclude_unset=True)
+    return pcs.update_item(db, user, project_id, item_id, payload)
+
+
+@router.delete("/{project_id}/checklist/{item_id}")
+def delete_checklist_item(
+    project_id: uuid.UUID,
+    item_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return pcs.delete_item(db, user, project_id, item_id)
+
+
+@router.post("/{project_id}/checklist/{item_id}/comments")
+def add_checklist_comment(
+    project_id: uuid.UUID,
+    item_id: uuid.UUID,
+    body: ProjectChecklistCommentCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return pcs.add_comment(db, user, project_id, item_id, body.body)
+
+
+@router.post("/{project_id}/checklist/{item_id}/attachments")
+async def upload_checklist_attachments(
+    project_id: uuid.UUID,
+    item_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    files: list[UploadFile] = File(...),
+):
+    user = require_user(request)
+    return pcs.upload_attachments(db, user, project_id, item_id, files)
+
+
+@router.get("/{project_id}/checklist/{item_id}/attachments/{attachment_id}")
+def download_checklist_attachment(
+    project_id: uuid.UUID,
+    item_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    path, filename = pcs.get_attachment(db, user, project_id, item_id, attachment_id)
+    mime, _ = mimetypes.guess_type(filename)
+    return FileResponse(path, media_type=mime or "application/octet-stream", filename=safe_filename(filename))
+
+
+@router.delete("/{project_id}/checklist/{item_id}/attachments/{attachment_id}")
+def delete_checklist_attachment(
+    project_id: uuid.UUID,
+    item_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return pcs.delete_attachment(db, user, project_id, item_id, attachment_id)
 
