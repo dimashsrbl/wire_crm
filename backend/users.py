@@ -74,7 +74,10 @@ def verify_password(password: str, stored: str) -> bool:
 def avatar_url_for(user: User | None) -> str | None:
     if not user or not user.avatar_path:
         return None
-    return f"/api/profile/avatar/{user.id}"
+    from pathlib import Path
+
+    name = Path(user.avatar_path).name
+    return f"/api/profile/avatar/{user.id}?v={name}"
 
 
 def user_to_dict(user: User, include_department: bool = True) -> dict[str, Any]:

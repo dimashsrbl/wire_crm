@@ -228,6 +228,9 @@ def _can_view(db: Session, user: dict[str, Any], row: MrRequest) -> bool:
         return True
     if ncr_svc.is_tech_user_id(db, uid):
         return True
+    # ОТК открывает ПЗ из NCR / ссылок disposition
+    if ncr_svc.is_otk_user_id(db, uid):
+        return True
     # Цех видит ПЗ после отправки — чтобы запрашивать материалы со склада
     if row.status != "draft" and _is_production_user(db, uid):
         return True
@@ -969,6 +972,9 @@ def upload_om_scan(db: Session, user: dict[str, Any], mr_id: uuid.UUID, file: Up
                 entity_id=str(ncr.id),
             )
     db.commit()
+    from backend.integration.document_ingest import schedule_ingest
+
+    schedule_ingest(row.id, path, row.om_scan_name or path.name, row.number)
     return get_mr(db, user, mr_id)
 
 

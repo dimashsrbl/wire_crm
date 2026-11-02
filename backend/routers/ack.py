@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import mimetypes
 import uuid
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Request, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -12,6 +13,24 @@ from backend.db import get_db
 from backend.services import ack_service as acs
 
 router = APIRouter(prefix="/api/ack", tags=["ack"])
+
+# PDF и картинки можно открыть в браузере. ZIP и офисные файлы только скачиваются.
+_PREVIEW_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+
+
+def _ack_file_response(path: Path, filename: str) -> FileResponse:
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".zip":
+        media_type = "application/zip"
+    else:
+        media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    disposition = "inline" if suffix in _PREVIEW_SUFFIXES else "attachment"
+    return FileResponse(
+        path,
+        media_type=media_type,
+        filename=filename,
+        content_disposition_type=disposition,
+    )
 
 
 @router.get("/meta")
@@ -66,8 +85,7 @@ async def upload_order(
 def get_order_file(ack_id: uuid.UUID, file_id: uuid.UUID, request: Request, db: Session = Depends(get_db)):
     user = require_user(request)
     path, filename = acs.get_order_path(db, user, ack_id, file_id)
-    mime = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    return FileResponse(path, media_type=mime, filename=filename)
+    return _ack_file_response(path, filename)
 
 
 @router.delete("/{ack_id}/order/{file_id}")
@@ -80,8 +98,7 @@ def delete_order_file(ack_id: uuid.UUID, file_id: uuid.UUID, request: Request, d
 def get_order(ack_id: uuid.UUID, request: Request, db: Session = Depends(get_db)):
     user = require_user(request)
     path, filename = acs.get_order_path(db, user, ack_id)
-    mime = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    return FileResponse(path, media_type=mime, filename=filename)
+    return _ack_file_response(path, filename)
 
 
 @router.delete("/{ack_id}/order")
@@ -129,6 +146,12 @@ def submit_ack(
 ):
     user = require_user(request)
     return acs.submit_ack(db, user, ack_id, body or {})
+
+
+@router.post("/{ack_id}/unlock-edit")
+def unlock_edit_ack(ack_id: uuid.UUID, request: Request, body: dict | None = None, db: Session = Depends(get_db)):
+    user = require_user(request)
+    return acs.unlock_edit_ack(db, user, ack_id, body or {})
 
 
 @router.post("/{ack_id}/approve")

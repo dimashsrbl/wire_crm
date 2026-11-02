@@ -38,6 +38,24 @@ MAGIC_BY_EXTENSION: dict[str, tuple[bytes, ...]] = {
 }
 TEXT_EXTENSIONS = {".txt", ".csv", ".md"}
 
+# Документы, которые можно грузить в заявки / оплату / чат / согласования.
+DOCUMENT_UPLOAD_SUFFIXES = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".docm",
+    ".xls",
+    ".xlsx",
+    ".xlsm",
+    ".ppt",
+    ".pptx",
+}
+
 
 def safe_filename(value: str | None) -> str:
     name = Path((value or "file").replace("\\", "/")).name
@@ -59,7 +77,11 @@ def _validate_header(filename: str, header: bytes) -> str:
     if header.startswith((b"MZ", b"\x7fELF")) or header.startswith(b"#!"):
         raise HTTPException(status_code=415, detail="Обнаружен исполняемый файл")
     signatures = MAGIC_BY_EXTENSION.get(ext)
-    if signatures:
+    if ext == ".pdf":
+        # PDF readers accept a short preamble before %PDF- (common in scanner output).
+        if b"%PDF-" not in header[:1024]:
+            raise HTTPException(status_code=415, detail="Содержимое файла не соответствует расширению")
+    elif signatures:
         if not any(header.startswith(signature) for signature in signatures):
             raise HTTPException(status_code=415, detail="Содержимое файла не соответствует расширению")
         if ext == ".webp" and header[8:12] != b"WEBP":

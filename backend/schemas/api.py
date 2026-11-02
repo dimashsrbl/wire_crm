@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
@@ -107,6 +108,7 @@ class UserCreate(BaseModel):
 
 
 class UserUpdate(BaseModel):
+    login: str | None = Field(default=None, min_length=1, max_length=64)
     first_name: str | None = Field(default=None, min_length=1, max_length=64)
     last_name: str | None = Field(default=None, min_length=1, max_length=64)
     display_name: str | None = Field(default=None, min_length=1, max_length=128)
@@ -118,6 +120,16 @@ class UserUpdate(BaseModel):
     is_active: bool | None = None
     email: str | None = Field(default=None, max_length=256)
     email_notifications: bool | None = None
+
+    @field_validator("login")
+    @classmethod
+    def normalize_login(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", value):
+            raise ValueError("Логин: латиница, цифры, точка, дефис или подчёркивание")
+        return value
 
     @field_validator("password")
     @classmethod
@@ -422,6 +434,17 @@ class ConferenceBookingCreate(BaseModel):
     start_time: str = Field(min_length=4, max_length=5)
     end_time: str = Field(min_length=4, max_length=5)
     title: str = Field(default="", max_length=256)
+
+
+class MeetingIn(BaseModel):
+    title: str = Field(default="", max_length=256)
+    agenda: str = Field(default="", max_length=4000)
+    day: str = Field(default="", max_length=10)
+    start_time: str = Field(default="", max_length=5)
+    end_time: str = Field(default="", max_length=5)
+    place_kind: str = Field(default="", max_length=16)
+    place: str = Field(default="", max_length=256)
+    participant_ids: list[str] = Field(default_factory=list, max_length=300)
 
 
 class PersonalTaskCategoryCreate(BaseModel):

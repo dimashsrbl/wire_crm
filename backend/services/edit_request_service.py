@@ -231,6 +231,11 @@ def _can_entity_request_edit(db: Session, user: dict[str, Any], entity_type: str
         from backend.services import ncr_service as ncr_svc
 
         return ncr_svc.is_tech_user_id(db, uid)
+    if entity_type == "dwg":
+        from backend.services.dwg_service import tech_already_approved
+
+        if tech_already_approved(row):
+            return False
     if _entity_creator_id(row) != uid:
         return False
     return True
@@ -289,6 +294,21 @@ def dr_responsible_would_route_to_lead(db: Session, user: dict[str, Any], row: A
     from backend.services.dr_service import dr_responsible_can_request_pdf_edit
 
     return dr_responsible_can_request_pdf_edit(db, user, row)
+
+
+def _annotate_dwg_edit(db: Session, row: DocumentEditRequest, payload: dict[str, Any]) -> dict[str, Any]:
+    if row.entity_type != "dwg" or row.status != "pending":
+        return payload
+    try:
+        entity = _load_entity(db, "dwg", row.entity_id)
+    except HTTPException:
+        return payload
+    from backend.services.dwg_service import edit_apply_block_reason
+
+    reason = edit_apply_block_reason(entity)
+    if reason:
+        payload["apply_blocked_reason"] = reason
+    return payload
 
 
 def list_for_entity(db: Session, user: dict[str, Any], entity_type: str, entity_id: str) -> list[dict[str, Any]]:
@@ -392,6 +412,11 @@ def create(
     if user.get("role") == "admin":
         raise HTTPException(status_code=400, detail="Администратор редактирует документ напрямую")
     row_entity = _load_entity(db, et, eid)
+    if et == "dwg":
+        from backend.services.dwg_service import DWG_EDIT_AFTER_TECH, tech_already_approved
+
+        if tech_already_approved(row_entity):
+            raise HTTPException(status_code=400, detail=DWG_EDIT_AFTER_TECH)
     if not _can_entity_request_edit(db, user, et, row_entity):
         raise HTTPException(status_code=400, detail="Запрос на редактирование недоступен для этого документа")
     if pending_for_entity(db, et, eid):
@@ -522,6 +547,12 @@ def decide(
     type_label = TYPE_LABELS.get(row.entity_type, row.entity_type)
     if decision == "approved":
         entity_before = _load_entity(db, row.entity_type, row.entity_id)
+        if row.entity_type == "dwg":
+            from backend.services.dwg_service import edit_apply_block_reason
+
+            blocked = edit_apply_block_reason(entity_before)
+            if blocked:
+                raise HTTPException(status_code=400, detail=blocked)
         row.previous_status = _entity_status(entity_before, row.entity_type)
         if http_request is not None:
             log_audit(

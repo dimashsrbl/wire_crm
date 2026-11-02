@@ -13,6 +13,7 @@ from backend.users import get_user_by_token, user_to_dict
 
 PUBLIC_PATHS = {
     "/",
+    "/tg",
     "/api/health/live",
     "/api/health/ready",
     "/api/auth/login",
@@ -100,11 +101,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 "display_name": "Локальный",
                 "role": "admin",
             }
-            return self._secure(await call_next(request))
+            return self._secure(await call_next(request), request.url.path)
 
         if _is_public(request.url.path):
             request.state.user = resolve_user(request)
-            return self._secure(await call_next(request))
+            return self._secure(await call_next(request), request.url.path)
 
         token, source = access_token(request)
         user = resolve_user(request)
@@ -113,7 +114,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 content='{"detail":"Unauthorized"}',
                 status_code=401,
                 media_type="application/json",
-            ))
+            ), request.url.path)
         request.state.user = user
         request.state.auth_token = token
         request.state.auth_source = source
@@ -130,23 +131,30 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     content='{"detail":"CSRF token missing or invalid"}',
                     status_code=403,
                     media_type="application/json",
-                ))
-        return self._secure(await call_next(request))
+                ), request.url.path)
+        return self._secure(await call_next(request), request.url.path)
 
     @staticmethod
-    def _secure(response: Response) -> Response:
-        settings = get_settings()
+    def _secure(response: Response, path: str = "") -> Response:
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        # FaceID на сайте: камера разрешена только своему origin; микрофон/гео — нет
         response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; "
-            "object-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; "
-            "style-src 'self' 'unsafe-inline'; "
-            "script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:"
-        )
-        if settings.is_production:
+        if path == "/tg":
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; base-uri 'self'; "
+                "frame-ancestors https://web.telegram.org https://*.telegram.org; "
+                "object-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; "
+                "style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' https://telegram.org; connect-src 'self'"
+            )
+        else:
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; "
+                "object-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; "
+                "style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:"
+            )
+        if get_settings().is_production:
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         return response

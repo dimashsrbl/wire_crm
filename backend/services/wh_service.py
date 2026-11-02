@@ -7,11 +7,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend.access import get_head_for_department, is_workshop_head, is_workshop_head_user_id
-from backend.models.orm import Department, MrRequest, ReworkRequest, User, WhLine, WhRequest
+from backend.models.orm import Department, MrRequest, ReworkRequest, StockPile, User, WhIssueLog, WhLine, WhRequest
 from backend.services.notification_service import notify
 from backend.user_names import user_name_fields
 
@@ -106,6 +106,46 @@ def can_access_wh_nav(db: Session, user: dict[str, Any]) -> bool:
     if db.scalar(select(WhRequest.id).where(WhRequest.creator_id == uid).limit(1)):
         return True
     return False
+
+
+def warehouse_staff(db: Session) -> list[User]:
+    """Все активные сотрудники отдела склада."""
+    wh = _dept_by_code(db, "warehouse")
+    clauses = [User.job_title.ilike("%склад%")]
+    if wh:
+        clauses.append(User.department_id == wh.id)
+    return list(
+        db.scalars(
+            select(User).where(User.is_active.is_(True), or_(*clauses)).order_by(User.display_name)
+        ).all()
+    )
+
+
+def _staff_options(db: Session) -> list[dict[str, str]]:
+    options = []
+    for person in warehouse_staff(db):
+        names = user_name_fields(person)
+        options.append(
+            {
+                "id": str(person.id),
+                "name": names.get("short_name") or person.display_name or person.login,
+            }
+        )
+    return options
+
+
+def _require_issuer(db: Session, raw: Any) -> User:
+    try:
+        issuer_id = uuid.UUID(str(raw or ""))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Укажите, кто отдал") from exc
+    allowed = {person.id for person in warehouse_staff(db)}
+    if issuer_id not in allowed:
+        raise HTTPException(status_code=400, detail="Отдать может сотрудник склада")
+    issuer = db.get(User, issuer_id)
+    if not issuer or not issuer.is_active:
+        raise HTTPException(status_code=400, detail="Отдать может сотрудник склада")
+    return issuer
 
 
 def can_access_wh(db: Session, user: dict[str, Any]) -> bool:
@@ -579,3 +619,390 @@ def issue_wh(db: Session, user: dict[str, Any], wh_id: uuid.UUID, body: dict[str
     )
     db.commit()
     return get_wh(db, user, wh_id)
+
+
+def can_record_issue(db: Session, user: dict[str, Any]) -> bool:
+    """Любой активный сотрудник отдела «Склад», не только заведующий."""
+    if user.get("role") == "admin":
+        return True
+    uid = uuid.UUID(user["id"])
+    if _is_warehouse_user(db, uid):
+        return True
+    person = db.get(User, uid)
+    if not person or not person.is_active:
+        return False
+    dept = db.get(Department, person.department_id) if person.department_id else None
+    blob = " ".join(
+        part
+        for part in (
+            person.job_title or "",
+            dept.name if dept else "",
+            dept.code if dept else "",
+        )
+        if part
+    ).lower()
+    return "склад" in blob or "warehouse" in blob
+
+
+def can_view_issue_log(db: Session, user: dict[str, Any]) -> bool:
+    if user.get("role") in {"admin", "management"}:
+        return True
+    return can_access_wh(db, user)
+
+
+def _issue_dict(row: WhIssueLog) -> dict[str, Any]:
+    issuer = _user_brief(row.issuer)
+    recipient = _user_brief(row.recipient)
+    deleted_by = _user_brief(getattr(row, "deleted_by", None))
+    return {
+        "id": str(row.id),
+        "item_name": row.item_name,
+        "qty": row.qty,
+        "unit": row.unit or "",
+        "issuer": issuer,
+        "issuer_id": str(row.issuer_id),
+        "issuer_name": (issuer or {}).get("short_name") or (issuer or {}).get("display_name") or "",
+        "recipient_id": str(row.recipient_id) if row.recipient_id else "",
+        "recipient_name": row.recipient_name or (recipient or {}).get("short_name") or "",
+        "face_score": row.face_score or "",
+        "expect_return": bool(row.expect_return),
+        "comment": row.comment or "",
+        "returned_at": _fmt_dt(row.returned_at),
+        "created_at": _fmt_dt(row.created_at),
+        "deleted_at": _fmt_dt(getattr(row, "deleted_at", None)),
+        "delete_comment": getattr(row, "delete_comment", None) or "",
+        "deleted_by_name": (deleted_by or {}).get("short_name")
+        or (deleted_by or {}).get("display_name")
+        or "",
+        "is_deleted": bool(getattr(row, "deleted_at", None)),
+        "pile_id": str(row.stock_pile_id) if row.stock_pile_id else "",
+        "from_stock": bool(row.stock_pile_id),
+        "supplier_name": (
+            row.stock_pile.supplier.name
+            if getattr(row, "stock_pile", None) is not None and row.stock_pile.supplier is not None
+            else ""
+        ),
+    }
+
+
+def list_issue_log(
+    db: Session, user: dict[str, Any], query: str = "", *, deleted: bool = False
+) -> dict[str, Any]:
+    if not can_view_issue_log(db, user):
+        raise HTTPException(status_code=403, detail="Нет доступа к журналу склада")
+    q = (
+        select(WhIssueLog)
+        .options(
+            joinedload(WhIssueLog.issuer),
+            joinedload(WhIssueLog.recipient),
+            joinedload(WhIssueLog.returned_by),
+            joinedload(WhIssueLog.deleted_by),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.good),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.supplier),
+        )
+        .order_by(
+            WhIssueLog.deleted_at.desc() if deleted else WhIssueLog.created_at.desc()
+        )
+    )
+    if deleted:
+        q = q.where(WhIssueLog.deleted_at.is_not(None))
+    else:
+        q = q.where(WhIssueLog.deleted_at.is_(None))
+    needle = _clean(query, 128)
+    if needle:
+        like = f"%{needle}%"
+        q = q.where(or_(WhIssueLog.item_name.ilike(like), WhIssueLog.recipient_name.ilike(like)))
+    rows = db.scalars(q.limit(5000)).all()
+    can_rec = can_record_issue(db, user)
+    return {
+        "can_record": can_rec,
+        "can_delete": can_rec,
+        "can_edit": can_rec,
+        "staff": _staff_options(db) if can_rec else [],
+        "deleted_view": bool(deleted),
+        "items": [_issue_dict(row) for row in rows],
+    }
+
+
+def _load_issue(db: Session, issue_id: uuid.UUID) -> WhIssueLog | None:
+    return db.scalar(
+        select(WhIssueLog)
+        .where(WhIssueLog.id == issue_id)
+        .options(
+            joinedload(WhIssueLog.issuer),
+            joinedload(WhIssueLog.recipient),
+            joinedload(WhIssueLog.returned_by),
+            joinedload(WhIssueLog.deleted_by),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.good),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.supplier),
+        )
+    )
+
+
+def _apply_issue_edit(row: WhIssueLog, fields: dict[str, Any], issuer: User | None) -> None:
+    if row.deleted_at:
+        raise HTTPException(status_code=400, detail="Удалённую выдачу нельзя править")
+    if row.returned_at and not fields["expect_return"]:
+        raise HTTPException(status_code=400, detail="Позиция уже возвращена")
+    row.item_name = fields["item_name"]
+    row.qty = fields["qty"]
+    row.unit = fields["unit"]
+    row.comment = fields["comment"]
+    row.expect_return = bool(fields["expect_return"])
+    if issuer is not None:
+        row.issuer_id = issuer.id
+
+
+def update_issue(db: Session, user: dict[str, Any], issue_id: uuid.UUID, body: dict[str, Any]) -> dict[str, Any]:
+    """Правка строки журнала. Кто забрал и подпись Face ID не меняются."""
+    if not can_record_issue(db, user):
+        raise HTTPException(status_code=403, detail="Править выдачу может сотрудник отдела Склад")
+    row = _load_issue(db, issue_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Запись не найдена")
+    fields = _issue_lines(body)[0]
+    issuer = None
+    raw_issuer = body.get("issuer_id")
+    if raw_issuer and str(raw_issuer) != str(row.issuer_id):
+        issuer = _require_issuer(db, raw_issuer)
+    if row.stock_pile_id:
+        from backend.services import stock_service as stock
+
+        old_qty = stock.parse_qty(row.qty)
+        new_qty = stock.parse_qty(fields["qty"])
+        if new_qty <= 0:
+            raise HTTPException(status_code=400, detail="Укажите количество")
+        if row.returned_at and (new_qty != old_qty or bool(fields["expect_return"]) != bool(row.expect_return)):
+            raise HTTPException(status_code=400, detail="Позиция уже возвращена")
+        if new_qty != old_qty or bool(fields["expect_return"]) != bool(row.expect_return):
+            pile = stock.lock_pile_by_id(db, row.stock_pile_id)
+            stock.apply_issue_change(
+                db,
+                pile,
+                old_qty=old_qty,
+                old_expect=bool(row.expect_return),
+                old_returned=bool(row.returned_at),
+                new_qty=new_qty,
+                new_expect=bool(fields["expect_return"]),
+                new_returned=bool(row.returned_at),
+                issue_id=row.id,
+                number=row.item_name,
+                kind="adjust",
+            )
+        fields = {**fields, "item_name": row.item_name, "unit": row.unit or fields["unit"]}
+    _apply_issue_edit(row, fields, issuer)
+    db.commit()
+    loaded = _load_issue(db, row.id)
+    return _issue_dict(loaded or row)
+
+
+def delete_issue(db: Session, user: dict[str, Any], issue_id: uuid.UUID, body: dict[str, Any]) -> dict[str, Any]:
+    """Мягкое удаление записи выдачи — только склад, с обязательным комментарием."""
+    if not can_record_issue(db, user):
+        raise HTTPException(status_code=403, detail="Удалить выдачу может сотрудник отдела Склад")
+    comment = _clean(body.get("comment") or body.get("delete_comment"), 2000)
+    if not comment:
+        raise HTTPException(status_code=400, detail="Укажите комментарий — почему удаляете")
+    row = db.scalar(
+        select(WhIssueLog)
+        .where(WhIssueLog.id == issue_id)
+        .options(
+            joinedload(WhIssueLog.issuer),
+            joinedload(WhIssueLog.recipient),
+            joinedload(WhIssueLog.returned_by),
+            joinedload(WhIssueLog.deleted_by),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.good),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.supplier),
+        )
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Запись не найдена")
+    if row.deleted_at:
+        raise HTTPException(status_code=400, detail="Уже удалено")
+    if row.stock_pile_id and not row.returned_at:
+        from backend.services import stock_service as stock
+
+        pile = stock.lock_pile_by_id(db, row.stock_pile_id)
+        stock.apply_issue_change(
+            db,
+            pile,
+            old_qty=stock.parse_qty(row.qty),
+            old_expect=bool(row.expect_return),
+            old_returned=False,
+            new_qty=stock.parse_qty(0),
+            new_expect=False,
+            new_returned=False,
+            issue_id=row.id,
+            number=row.item_name,
+            kind="restore",
+        )
+    row.deleted_at = _now()
+    row.deleted_by_id = uuid.UUID(user["id"])
+    row.delete_comment = comment
+    db.commit()
+    loaded = db.scalar(
+        select(WhIssueLog)
+        .where(WhIssueLog.id == row.id)
+        .options(
+            joinedload(WhIssueLog.issuer),
+            joinedload(WhIssueLog.recipient),
+            joinedload(WhIssueLog.returned_by),
+            joinedload(WhIssueLog.deleted_by),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.good),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.supplier),
+        )
+    )
+    return _issue_dict(loaded or row)
+
+
+def record_issue(db: Session, user: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    if not can_record_issue(db, user):
+        raise HTTPException(status_code=403, detail="Записать выдачу может любой сотрудник отдела Склад")
+    lines = _issue_lines(body)
+    issuer = _require_issuer(db, body.get("issuer_id"))
+    image = str(body.get("image_base64") or "")
+    from backend.services import face_gateway as fg
+
+    found = fg.identify_live(image_base64=image)
+    if not found.get("match"):
+        raise HTTPException(status_code=403, detail=fg.human_reason(found.get("reason")))
+    recipient_name = fg.recognized_short_name(found)[:256]
+    if not recipient_name:
+        raise HTTPException(status_code=403, detail="Лицо узнано, но имя в Face ID пустое")
+    score = found.get("score")
+    now = _now()
+    from backend.models.orm import CatalogGood
+    from backend.services import stock_service as stock
+
+    created: list[WhIssueLog] = []
+    for line in lines:
+        pile = None
+        item_name = line["item_name"]
+        unit = line["unit"]
+        if line.get("pile_id"):
+            try:
+                pile_id = uuid.UUID(line["pile_id"])
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="Позиция склада не найдена") from exc
+            pile = stock.lock_pile_by_id(db, pile_id)
+            qty = stock.parse_qty(line["qty"])
+            if qty <= 0:
+                raise HTTPException(status_code=400, detail="Укажите количество")
+            good = db.get(CatalogGood, pile.good_id)
+            if good:
+                item_name = good.name[:512]
+                unit = good.unit or unit
+        row = WhIssueLog(
+            item_name=item_name,
+            qty=line["qty"],
+            unit=unit,
+            issuer_id=issuer.id,
+            recipient_id=None,
+            recipient_name=recipient_name,
+            face_score="" if score is None else str(score)[:32],
+            face_check_id=str(found.get("check_id") or "")[:64],
+            expect_return=line["expect_return"],
+            comment=line["comment"],
+            created_at=now,
+            stock_pile_id=pile.id if pile else None,
+        )
+        db.add(row)
+        db.flush()
+        if pile:
+            stock.apply_issue_change(
+                db,
+                pile,
+                old_qty=stock.parse_qty(0),
+                old_expect=False,
+                old_returned=False,
+                new_qty=stock.parse_qty(line["qty"]),
+                new_expect=bool(line["expect_return"]),
+                new_returned=False,
+                issue_id=row.id,
+                number=item_name,
+                kind="issue",
+            )
+        created.append(row)
+    db.commit()
+    return {"count": len(created)}
+
+
+def _issue_lines(body: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = body.get("lines")
+    source = raw if isinstance(raw, list) and raw else [body]
+    lines: list[dict[str, Any]] = []
+    for item in source:
+        if not isinstance(item, dict):
+            continue
+        item_name = _clean(item.get("item_name") or item.get("name"), 512)
+        qty = _clean(item.get("qty"), 64)
+        if not item_name and not qty and not _clean(item.get("comment"), 1):
+            continue
+        if not item_name:
+            raise HTTPException(status_code=400, detail="Укажите товар")
+        if not qty:
+            raise HTTPException(status_code=400, detail="Укажите количество")
+        lines.append(
+            {
+                "item_name": item_name,
+                "qty": qty,
+                "unit": _clean(item.get("unit"), 64),
+                "comment": _clean(item.get("comment"), 2000),
+                "expect_return": item.get("expect_return") in {True, "true", "1", 1, "on"},
+                "pile_id": str(item.get("pile_id") or "").strip(),
+            }
+        )
+    if not lines:
+        raise HTTPException(status_code=400, detail="Добавьте товар")
+    return lines
+
+
+def return_issue(db: Session, user: dict[str, Any], issue_id: uuid.UUID) -> dict[str, Any]:
+    if not can_record_issue(db, user):
+        raise HTTPException(status_code=403, detail="Возврат отмечает сотрудник отдела Склад")
+    row = db.scalar(
+        select(WhIssueLog)
+        .where(WhIssueLog.id == issue_id)
+        .options(joinedload(WhIssueLog.issuer), joinedload(WhIssueLog.recipient), joinedload(WhIssueLog.returned_by))
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Запись не найдена")
+    if row.deleted_at:
+        raise HTTPException(status_code=400, detail="Запись удалена")
+    if not row.expect_return:
+        raise HTTPException(status_code=400, detail="Эта выдача без возврата")
+    if row.returned_at:
+        raise HTTPException(status_code=400, detail="Уже возвращено")
+    if row.stock_pile_id:
+        from backend.services import stock_service as stock
+
+        pile = stock.lock_pile_by_id(db, row.stock_pile_id)
+        stock.apply_issue_change(
+            db,
+            pile,
+            old_qty=stock.parse_qty(row.qty),
+            old_expect=True,
+            old_returned=False,
+            new_qty=stock.parse_qty(row.qty),
+            new_expect=True,
+            new_returned=True,
+            issue_id=row.id,
+            number=row.item_name,
+            kind="return",
+        )
+    row.returned_at = _now()
+    row.returned_by_id = uuid.UUID(user["id"])
+    db.commit()
+    loaded = db.scalar(
+        select(WhIssueLog)
+        .where(WhIssueLog.id == row.id)
+        .options(
+            joinedload(WhIssueLog.issuer),
+            joinedload(WhIssueLog.recipient),
+            joinedload(WhIssueLog.returned_by),
+            joinedload(WhIssueLog.deleted_by),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.good),
+            joinedload(WhIssueLog.stock_pile).joinedload(StockPile.supplier),
+        )
+    )
+    return _issue_dict(loaded or row)

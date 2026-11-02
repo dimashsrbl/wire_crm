@@ -2,10 +2,17 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#0a84ff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#1c1c1e" media="(prefers-color-scheme: dark)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="format-detection" content="telephone=no" />
   <title>WireFlow — Задачи и согласования</title>
   <link rel="icon" type="image/png" href="/static/images/favicon.png" />
+  <link rel="apple-touch-icon" href="/static/images/favicon.png" />
   <script>
     (function () {
       try {
@@ -17,10 +24,10 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=20261008a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261102c" />
   <link rel="stylesheet" href="/static/fonts/wiretech-mark.css?v=20260810b" />
 </head>
-<body>
+<body class="wf-app">
   <div id="loginOverlay" class="login-overlay hidden">
     <div class="login-card">
       <div class="login-brand">
@@ -96,6 +103,10 @@
         <span class="mobile-tab-icon" aria-hidden="true">💬</span>
         <span class="mobile-tab-label">Чаты</span>
       </button>
+      <button type="button" class="mobile-tab" data-mobile-tab="more" onclick="openMobileMoreMenu()" aria-label="Меню">
+        <span class="mobile-tab-icon" aria-hidden="true">☰</span>
+        <span class="mobile-tab-label">Ещё</span>
+      </button>
     </nav>
   </div>
 
@@ -139,7 +150,7 @@
 
   <script src="/static/bom-sheet/bom-fallback.js?v=20260811c"></script>
   <script src="/static/bom-sheet/bom-sheet.js?v=20260805b"></script>
-  <script src="/static/app.js?v=20261009d"></script>
+  <script src="/static/app.js?v=20261102f"></script>
   <script src="/static/dropzone.js?v=20260922a"></script>
 </body>
 </html>

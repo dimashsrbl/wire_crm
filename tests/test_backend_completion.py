@@ -56,6 +56,19 @@ def test_upload_validates_extension_and_signature(monkeypatch, tmp_path, upload_
     assert size == 13
 
 
+def test_upload_accepts_pdf_with_preamble(monkeypatch, tmp_path, upload_settings) -> None:
+    monkeypatch.setattr(upload_security, "get_settings", lambda: upload_settings)
+    path, _name, _mime, _size = upload_security.save_validated_upload(
+        _upload("scan.pdf", b"\xef\xbb\xbf\r\n%PDF-1.4\nbody"), tmp_path, max_bytes=1024
+    )
+    assert path.is_file()
+    with pytest.raises(HTTPException) as error:
+        upload_security.save_validated_upload(
+            _upload("fake.pdf", b"x" * 1100 + b"%PDF-1.4"), tmp_path, max_bytes=4096
+        )
+    assert error.value.status_code == 415
+
+
 def test_upload_rejects_disguised_and_executable_files(monkeypatch, tmp_path, upload_settings) -> None:
     monkeypatch.setattr(upload_security, "get_settings", lambda: upload_settings)
     with pytest.raises(HTTPException) as disguised:

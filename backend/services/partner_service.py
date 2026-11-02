@@ -11,11 +11,11 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from backend.access import user_is_head
 from backend.config import ROOT_DIR
 from backend.models.orm import Partner, PartnerContact, PartnerContract, PrKpOffer, PrPayment, PrPaymentLine, User
-from backend.upload_security import remove_file, save_validated_upload
+from backend.upload_security import DOCUMENT_UPLOAD_SUFFIXES, remove_file, save_validated_upload
 
 PARTNER_CONTRACT_DIR = ROOT_DIR / "data" / "partner_contracts"
 PARTNER_CONTRACT_MAX_BYTES = 25 * 1024 * 1024
-PARTNER_CONTRACT_SUFFIXES = {".pdf", ".docx", ".docm", ".xlsx", ".txt", ".png", ".jpg", ".jpeg", ".webp"}
+PARTNER_CONTRACT_SUFFIXES = set(DOCUMENT_UPLOAD_SUFFIXES) | {".txt"}
 
 
 def _user_brief(user: User | None) -> dict[str, Any] | None:
@@ -242,7 +242,7 @@ def _save_contract_file(contract_id: uuid.UUID, upload: UploadFile) -> tuple[str
     path, original_name, _mime, _size = save_validated_upload(upload, dest, max_bytes=PARTNER_CONTRACT_MAX_BYTES)
     if path.suffix.lower() not in PARTNER_CONTRACT_SUFFIXES:
         remove_file(path)
-        raise HTTPException(status_code=415, detail="Для договора допустимы PDF, Office, TXT или изображение")
+        raise HTTPException(status_code=415, detail="Для договора допустимы PDF, Word, Excel, TXT или изображение")
     rel = str(path.relative_to(ROOT_DIR)).replace("\\", "/")
     return rel, (original_name or path.name)[:256]
 
@@ -267,6 +267,10 @@ def create_partner_contract(
     if file and getattr(file, "filename", None):
         row.file_path, row.file_name = _save_contract_file(row.id, file)
     db.flush()
+    if row.file_path and row.file_name:
+        from backend.integration.document_ingest import schedule_ingest
+
+        schedule_ingest(row.id, ROOT_DIR / row.file_path, row.file_name, row.number)
     return _contract_dict(row)
 
 
@@ -294,6 +298,10 @@ def update_partner_contract(
     if file and getattr(file, "filename", None):
         row.file_path, row.file_name = _save_contract_file(row.id, file)
     db.flush()
+    if file and getattr(file, "filename", None) and row.file_path and row.file_name:
+        from backend.integration.document_ingest import schedule_ingest
+
+        schedule_ingest(row.id, ROOT_DIR / row.file_path, row.file_name, row.number)
     return _contract_dict(row)
 
 
@@ -304,7 +312,11 @@ def delete_partner_contract(db: Session, user: dict[str, Any], partner_id: uuid.
     row = next((c for c in (partner.contracts or []) if c.id == contract_id), None)
     if not row:
         raise HTTPException(status_code=404, detail="Договор не найден")
+    removed_id = row.id
     db.delete(row)
+    from backend.integration.document_ingest import schedule_delete
+
+    schedule_delete(removed_id)
     return {"ok": True}
 
 

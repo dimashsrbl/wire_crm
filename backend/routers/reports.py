@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 
 from backend.auth import require_user
 from backend.db import get_db
-from backend.services.report_service import build_report, report_csv
+from backend.services import department_workload_service as dept_workload
+from backend.services.report_service import build_report, report_csv, require_report_access
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -45,6 +46,33 @@ def summary(
 ):
     return _report(
         request, db, from_date, to_date, period_days, department_id, request_type_id
+    )
+
+
+@router.get("/department-workload")
+def department_workload_report(
+    request: Request,
+    db: Session = Depends(get_db),
+    department_id: uuid.UUID | None = None,
+):
+    user = require_user(request)
+    require_report_access(user)
+    return dept_workload.workload_report(db, user, department_id)
+
+
+@router.get("/department-workload.csv")
+def department_workload_csv(
+    request: Request,
+    db: Session = Depends(get_db),
+    department_id: uuid.UUID | None = None,
+):
+    user = require_user(request)
+    require_report_access(user)
+    report = dept_workload.workload_report(db, user, department_id)
+    return Response(
+        content=dept_workload.workload_report_csv(report),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="wireflow-dept-workload.csv"'},
     )
 
 

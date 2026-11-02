@@ -33,6 +33,10 @@ from backend.models.orm import (
     WhRequest,
     AckSheet,
     AckSigner,
+    EcpRequest,
+    DevconRequest,
+    TransferAct,
+    TransferActApproval,
 )
 from backend.user_names import user_name_fields
 
@@ -67,6 +71,7 @@ ACTION_LABELS: dict[str, str] = {
     "ack.created": "Создан лист ознакомления",
     "ack.submitted": "Лист отправлен на ознакомление",
     "ack.signed": "Сотрудник ознакомился",
+    "ack.edit": "Лист открыт на редактирование",
     "ack.closed": "Лист ознакомления закрыт",
     "request.created": "Заявка создана",
     "request.updated": "Заявка изменена",
@@ -158,7 +163,15 @@ def list_form_revisions(
         comment = (meta.get("comment") or "").strip()
         if comment and comment in hidden:
             continue
-        role = meta.get("role") or ""
+        role = (meta.get("role") or "").strip().lower()
+        # Служебные/админские возвраты не показываем в блоке «Возвраты на доработку»
+        if role in {"system", "admin", "management"} or (event.actor_login or "").lower() in {
+            "system",
+            "local",
+        }:
+            continue
+        if event.actor_id is None and role in {"", "system"}:
+            continue
         person = actors.get(event.actor_id) if event.actor_id else None
         at = event.at
         if at is not None and at.tzinfo is None:
@@ -166,8 +179,8 @@ def list_form_revisions(
         items.append(
             {
                 "at": at.isoformat() if at else None,
-                "role": role,
-                "role_label": meta.get("role_label") or labels.get(role, role) or "Согласующий",
+                "role": meta.get("role") or "",
+                "role_label": meta.get("role_label") or labels.get(meta.get("role") or "", meta.get("role") or "") or "Согласующий",
                 "actor_name": _name(person) if person else "",
                 "comment": comment,
             }
@@ -426,6 +439,35 @@ def _synthetic_rw(db: Session, rw_id: uuid.UUID) -> list[dict[str, Any]]:
     return events
 
 
+def _synthetic_ta(db: Session, act_id: uuid.UUID) -> list[dict[str, Any]]:
+    row = db.scalars(
+        select(TransferAct)
+        .where(TransferAct.id == act_id)
+        .options(
+            joinedload(TransferAct.creator),
+            selectinload(TransferAct.approvals).joinedload(TransferActApproval.user),
+        )
+    ).unique().first()
+    if not row:
+        return []
+    events = [_item(row.created_at, _name(row.creator), f"Создан акт {row.number}")]
+    if row.submitted_at:
+        events.append(_item(row.submitted_at, _name(row.creator), "Отправлен на согласование"))
+    from backend.services.transfer_act_service import ROLE_LABELS
+
+    for a in row.approvals:
+        label = ROLE_LABELS.get(a.role, a.role)
+        if a.status == "claimed" and a.claimed_at:
+            events.append(_item(a.claimed_at, _name(a.user), f"{label}: взято в работу"))
+        if a.status == "approved" and a.decided_at:
+            events.append(_item(a.decided_at, _name(a.user), f"{label}: согласовано"))
+    if row.closed_at:
+        events.append(_item(row.closed_at, None, "Акт закрыт"))
+    if row.revision_comment:
+        events.append(_item(row.updated_at, None, "Возврат на доработку", detail=row.revision_comment))
+    return events
+
+
 def _synthetic_ncr(db: Session, ncr_id: uuid.UUID) -> list[dict[str, Any]]:
     row = db.scalars(
         select(NcrReport)
@@ -462,6 +504,79 @@ def _synthetic_wh(db: Session, wh_id: uuid.UUID) -> list[dict[str, Any]]:
     return events
 
 
+def _synthetic_ecp(db: Session, ecp_id: uuid.UUID) -> list[dict[str, Any]]:
+    row = db.scalars(
+        select(EcpRequest)
+        .where(EcpRequest.id == ecp_id)
+        .options(
+            joinedload(EcpRequest.creator),
+            joinedload(EcpRequest.quality_user),
+            joinedload(EcpRequest.warehouse_user),
+            joinedload(EcpRequest.procurement_user),
+            joinedload(EcpRequest.pm_user),
+            joinedload(EcpRequest.tech_dir_user),
+        )
+    ).unique().first()
+    if not row:
+        return []
+    events = [_item(row.created_at, _name(row.creator), f"Создан ECP {row.number}")]
+    if row.submitted_at:
+        events.append(_item(row.submitted_at, _name(row.creator), "Отправлен на ОТК"))
+    steps = (
+        (row.quality_signed_at, row.quality_user, "Подписал ОТК"),
+        (row.warehouse_signed_at, row.warehouse_user, "Подписал склад"),
+        (row.procurement_signed_at, row.procurement_user, "Подписал закуп"),
+        (row.pm_signed_at, row.pm_user, "Подписал проектный менеджер"),
+        (row.td_signed_at, row.tech_dir_user, "Подписал технический директор"),
+    )
+    for at, person, text in steps:
+        if at:
+            events.append(_item(at, _name(person), text))
+    if row.closed_at:
+        label = "ECP утверждён" if row.status == "approved" else "ECP закрыт"
+        events.append(_item(row.closed_at, None, label))
+    return events
+
+
+def _synthetic_devcon(db: Session, doc_id: uuid.UUID) -> list[dict[str, Any]]:
+    row = db.scalars(
+        select(DevconRequest)
+        .where(DevconRequest.id == doc_id)
+        .options(
+            joinedload(DevconRequest.creator),
+            joinedload(DevconRequest.tech_dir_user),
+            joinedload(DevconRequest.pm_user),
+            joinedload(DevconRequest.workshop_user),
+            joinedload(DevconRequest.industrial_user),
+            joinedload(DevconRequest.design_user),
+            joinedload(DevconRequest.procurement_user),
+            joinedload(DevconRequest.qc_user),
+        )
+    ).unique().first()
+    if not row:
+        return []
+    events = [_item(row.created_at, _name(row.creator), f"Создан DEV-CON {row.number}")]
+    if row.submitted_at:
+        events.append(_item(row.submitted_at, _name(row.creator), "Отправлен на согласование"))
+    steps = (
+        (row.tech_dir_signed_at, row.tech_dir_user, row.tech_dir_decision, "Технический директор"),
+        (row.pm_signed_at, row.pm_user, row.pm_decision, "Проектный менеджер"),
+        (row.workshop_signed_at, row.workshop_user, row.workshop_decision, "Начальник цеха"),
+        (row.industrial_signed_at, row.industrial_user, row.industrial_decision, "Инженер-технолог"),
+        (row.design_signed_at, row.design_user, row.design_decision, "Инженер-конструктор"),
+        (row.procurement_signed_at, row.procurement_user, row.procurement_decision, "Закуп"),
+        (row.qc_signed_at, row.qc_user, row.qc_decision, "Инженер ОТК"),
+    )
+    for at, person, decision, title in steps:
+        if at:
+            verb = "согласовал" if decision == "approved" else "отклонил"
+            events.append(_item(at, _name(person), f"{title} {verb}"))
+    if row.closed_at:
+        label = "DEV-CON утверждён" if row.status == "approved" else "DEV-CON отклонён"
+        events.append(_item(row.closed_at, None, label))
+    return events
+
+
 def _synthetic_ack(db: Session, ack_id: uuid.UUID) -> list[dict[str, Any]]:
     row = db.scalars(
         select(AckSheet)
@@ -473,6 +588,15 @@ def _synthetic_ack(db: Session, ack_id: uuid.UUID) -> list[dict[str, Any]]:
     events = [_item(row.created_at, _name(row.creator), f"Создан лист ознакомления {row.number}")]
     if row.submitted_at:
         events.append(_item(row.submitted_at, _name(row.creator), "Отправлен на ознакомление"))
+    if row.edited_at:
+        events.append(
+            _item(
+                row.edited_at,
+                _name(row.creator),
+                "Открыто редактирование",
+                detail=row.edit_reason or None,
+            )
+        )
     for s in sorted(row.signers, key=lambda x: x.sort_order):
         if s.status == "approved" and s.decided_at:
             events.append(
@@ -592,6 +716,22 @@ def _assert_can_view(db: Session, user: dict[str, Any], entity_type: str, entity
         row = svc._load(db, doc_id)
         if not svc._can_view(db, user, row):
             raise HTTPException(status_code=403, detail="Нет доступа")
+    elif et == "ecp":
+        from backend.services import ecp_service as svc
+
+        row = svc._get(db, doc_id)
+        svc._require_view(db, user, row)
+    elif et == "devcon":
+        from backend.services import devcon_service as svc
+
+        row = svc._get(db, doc_id)
+        svc._require_view(db, user, row)
+    elif et == "ta":
+        from backend.services import transfer_act_service as svc
+
+        row = svc._load(db, doc_id)
+        if not svc._can_view(db, user, row):
+            raise HTTPException(status_code=403, detail="Нет доступа")
     else:
         raise HTTPException(status_code=400, detail=f"Неизвестный тип: {entity_type}")
 
@@ -638,6 +778,12 @@ def list_entity_history(
         synthetic = _synthetic_wh(db, uuid.UUID(entity_id))
     elif et == "ack":
         synthetic = _synthetic_ack(db, uuid.UUID(entity_id))
+    elif et == "ecp":
+        synthetic = _synthetic_ecp(db, uuid.UUID(entity_id))
+    elif et == "devcon":
+        synthetic = _synthetic_devcon(db, uuid.UUID(entity_id))
+    elif et == "ta":
+        synthetic = _synthetic_ta(db, uuid.UUID(entity_id))
 
     audit_parts: list[dict[str, Any]] = []
     for aid in audit_ids:

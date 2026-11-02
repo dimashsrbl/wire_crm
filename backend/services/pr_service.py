@@ -571,6 +571,21 @@ def _pr_lifecycle_phase(
     return "payment"
 
 
+def _procurement_buyer(inst) -> tuple[uuid.UUID | None, str | None]:
+    """Назначенный закупщик: исполнитель шага procurement, если он уже выбран."""
+    if not inst:
+        return None, None
+    for task in inst.tasks or []:
+        if task.step_key != "procurement" or not task.assignee_id:
+            continue
+        brief = _user_brief(getattr(task, "assignee", None))
+        name = None
+        if brief:
+            name = brief.get("short_name") or brief.get("display_name")
+        return task.assignee_id, name
+    return None, None
+
+
 def _short_names_ordered(db: Session, user_ids: list[uuid.UUID | None]) -> list[str]:
     """Уникальные short_name в порядке первого появления."""
     ordered: list[uuid.UUID] = []
@@ -678,7 +693,6 @@ def list_prs(db: Session, user: dict[str, Any], filter_key: str = "all") -> dict
     from backend.services.pr_payment_service import (
         _line_payment_status_map,
         _office_manager_holder_id,
-        _pr_procurement_user_id,
     )
 
     approved_ids = [r.id for r in rows if r.status in {"approved", "closed"}]
@@ -746,8 +760,9 @@ def list_prs(db: Session, user: dict[str, Any], filter_key: str = "all") -> dict
         if key != "all" and phase != key:
             continue
 
-        if r.id not in buyer_by_pr:
-            buyer_by_pr[r.id] = _pr_procurement_user_id(db, r.id) if phase in {"payment", "logistics"} else None
+        buyer_id, buyer_name = _procurement_buyer(inst)
+        if phase in {"payment", "logistics"}:
+            buyer_by_pr[r.id] = buyer_id
         holders = _pr_active_holder_names(
             db,
             r,
@@ -789,6 +804,8 @@ def list_prs(db: Session, user: dict[str, Any], filter_key: str = "all") -> dict
                 "is_mine": flags["is_mine"],
                 "is_initiator": r.creator_id == uid,
                 "creator_id": str(r.creator_id) if r.creator_id else None,
+                "buyer_id": str(buyer_id) if buyer_id else None,
+                "buyer_name": buyer_name,
                 "my_pending": flags["my_pending"],
                 "my_signed": flags["my_signed"],
                 "my_pending_step": flags["my_pending_step"],
@@ -1627,7 +1644,11 @@ def export_pr_xlsx(db: Session, user: dict[str, Any], pr_id: uuid.UUID) -> tuple
                 _set_merged_cell(ws, cell["date_cell"], cell["date"])
             if cell.get("decision_cell") and cell.get("decision"):
                 _set_merged_cell(ws, cell["decision_cell"], cell["decision"])
-            if cell.get("decision") == "APP" and cell.get("signature_cell") and cell.get("name"):
+            if (
+                cell.get("signature_cell")
+                and cell.get("name")
+                and _pr_export_puts_mark_signature(cell.get("step_key"), cell.get("decision") or "")
+            ):
                 _set_merged_cell(ws, cell["signature_cell"], cell["name"], signature=True)
             continue
         if cell["name_cell"] and cell["name"]:
@@ -1636,7 +1657,11 @@ def export_pr_xlsx(db: Session, user: dict[str, Any], pr_id: uuid.UUID) -> tuple
             _set_merged_cell(ws, cell["date_cell"], cell["date"])
         if cell.get("decision_cell") and cell.get("decision"):
             _set_merged_cell(ws, cell["decision_cell"], cell["decision"])
-        if cell.get("decision") == "APP" and cell.get("signature_cell") and cell.get("name"):
+        if (
+            cell.get("signature_cell")
+            and cell.get("name")
+            and _pr_export_puts_mark_signature(cell.get("step_key"), cell.get("decision") or "")
+        ):
             _set_merged_cell(ws, cell["signature_cell"], cell["name"], signature=True)
 
     for i, line in enumerate(row.lines):
@@ -1732,6 +1757,15 @@ def _docx_clear_approval_row(cells: list[DocxCell], *, clear_title: bool = True)
         _docx_set_cell(cells[0], "")
     for i in range(1, min(len(cells), 5)):
         _docx_set_cell(cells[i], "")
+
+
+def _pr_export_puts_mark_signature(step_key: str | None, decision: str) -> bool:
+    """Цифровая Mark-подпись в бланке после APP. Техдир только назначает закупщика — подпись на бумаге позже."""
+    if decision != "APP":
+        return False
+    if (step_key or "") == "technical_director":
+        return False
+    return True
 
 
 def _docx_fill_approval_row(
@@ -1895,7 +1929,7 @@ def export_pr_docx(db: Session, user: dict[str, Any], pr_id: uuid.UUID) -> tuple
                     name=name,
                     date_s=d if fill_decision else "",
                     decision=fill_decision,
-                    sign=fill_decision == "APP",
+                    sign=_pr_export_puts_mark_signature(step, fill_decision),
                 )
         else:
             for title_cell, name_cell, title, name in _draft_mid_excel_rows(db, row):

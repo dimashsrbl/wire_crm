@@ -720,6 +720,9 @@ def save_attachment(
         db.rollback()
         remove_file(dest_path)
         raise
+    from backend.integration.document_ingest import schedule_ingest
+
+    schedule_ingest(att.id, dest_path, safe_name, req.number)
     return att
 
 
@@ -803,14 +806,18 @@ def delete_attachment(db: Session, user: dict[str, Any], req: Request, att_id: u
         db,
         request=http_request,
         actor=user,
-        action="attachment.deleted",
-        entity_type="request",
-        entity_id=req.number,
-        meta={"filename": att.filename},
+            action="attachment.deleted",
+            entity_type="request",
+            entity_id=req.number,
+            meta={"filename": att.filename},
     )
+    attachment_id = att.id
     db.delete(att)
     db.commit()
     remove_file(path)
+    from backend.integration.document_ingest import schedule_delete
+
+    schedule_delete(attachment_id)
 
 
 STAGE_STATUSES = {"pending", "active", "waiting", "done"}
@@ -1342,6 +1349,9 @@ def save_stage_attachment(
         db.rollback()
         remove_file(dest_path)
         raise
+    from backend.integration.document_ingest import schedule_ingest
+
+    schedule_ingest(att.id, dest_path, safe_name, req.number)
     return att
 
 
@@ -1370,6 +1380,7 @@ def delete_stage_attachment(
     if not _can_delete_attachment(db, user, req, att.uploaded_by):
         raise HTTPException(status_code=403, detail="Удалить файл может загрузивший или ответственный")
     path = get_settings().attachments_path / att.stored_path
+    attachment_id = att.id
     log_audit(
         db,
         request=http_request,
@@ -1382,6 +1393,9 @@ def delete_stage_attachment(
     db.delete(att)
     db.commit()
     remove_file(path)
+    from backend.integration.document_ingest import schedule_delete
+
+    schedule_delete(attachment_id)
 
 
 def _can_manage_request_content(db: Session, user: dict[str, Any], req: Request) -> bool:

@@ -7,6 +7,27 @@ from uuid import uuid4
 from backend.services import ack_service as acs
 
 
+def test_withdraw_ack_is_initiator_or_admin() -> None:
+    creator = uuid4()
+    row = SimpleNamespace(creator_id=creator, status="circulating")
+    assert acs._can_withdraw({"id": str(creator), "role": "employee"}, row) is True
+    assert acs._can_withdraw({"id": str(uuid4()), "role": "admin"}, row) is True
+    assert acs._can_withdraw({"id": str(uuid4()), "role": "employee"}, row) is False
+    assert acs._can_withdraw({"id": str(uuid4()), "role": "management"}, row) is False
+
+
+def test_unlock_edit_is_initiator_or_admin_on_sent_sheet() -> None:
+    creator = uuid4()
+    circulating = SimpleNamespace(creator_id=creator, status="circulating")
+    closed = SimpleNamespace(creator_id=creator, status="closed")
+    draft = SimpleNamespace(creator_id=creator, status="draft")
+    assert acs._can_unlock_edit({"id": str(creator), "role": "employee"}, circulating) is True
+    assert acs._can_unlock_edit({"id": str(creator), "role": "employee"}, closed) is True
+    assert acs._can_unlock_edit({"id": str(uuid4()), "role": "admin"}, circulating) is True
+    assert acs._can_unlock_edit({"id": str(uuid4()), "role": "employee"}, circulating) is False
+    assert acs._can_unlock_edit({"id": str(creator), "role": "employee"}, draft) is False
+
+
 def test_can_access_ack_any_user_with_id() -> None:
     assert acs.can_access_ack(None, {"id": str(uuid4())}) is True
     assert acs.can_access_ack(None, {"role": "employee"}) is False
@@ -147,6 +168,41 @@ def test_ladder_only_current_step_can_sign() -> None:
     assert acs._pending_for_user(row, third) is signers[3]
 
 
+def test_leadership_signs_on_paper_and_does_not_block() -> None:
+    employee = uuid4()
+    director = uuid4()
+    signers = [
+        _signer(employee, 1, sort_order=0),
+        _signer(director, 1, sort_order=1),
+    ]
+    signers[1].user = SimpleNamespace(id=director, login="khamzin.d", display_name="Хамзин Дияр", job_title="Генеральный директор")
+    row = SimpleNamespace(status="circulating", signers=signers)
+    assert acs._is_paper_signer(signers[1]) is True
+    assert acs._is_paper_signer(signers[0]) is False
+    assert acs._pending_for_user(row, director) is None
+    director_user = {"id": str(director), "role": "management"}
+    assert acs._signer_dict(director_user, row, signers[1])["can_approve"] is False
+    assert acs._signer_dict(director_user, row, signers[1])["paper_sign"] is True
+    assert acs._active_step(row) == 1
+    signers[0].status = "approved"
+    assert acs._active_step(row) is None
+    assert acs._system_signers_done(row) is True
+
+    later = _signer(employee, 2)
+    paper_first = _signer(director, 1)
+    paper_first.user = SimpleNamespace(id=director, login="aliyev.a", display_name="Алиев Асхат", job_title="")
+    skipped = SimpleNamespace(status="circulating", signers=[paper_first, later])
+    assert acs._active_step(skipped) == 2
+    assert acs._pending_for_user(skipped, director) is None
+    assert acs._pending_for_user(skipped, employee) is later
+
+    only = _signer(director, 1)
+    only.user = SimpleNamespace(id=director, login="bilyalova.a", display_name="Билялова Айслу", job_title="")
+    leaders = SimpleNamespace(status="circulating", signers=[only])
+    assert acs._active_step(leaders) is None
+    assert acs._system_signers_done(leaders) is True
+
+
 def test_upload_appends_files_and_submit_notifies_current_step() -> None:
     svc = (Path(__file__).resolve().parents[1] / "backend" / "services" / "ack_service.py").read_text(encoding="utf-8")
     upload = svc[svc.index("def upload_order("):svc.index("def delete_order_file(")]
@@ -173,6 +229,38 @@ def test_append_document_keeps_order_then_sheet() -> None:
     buf = BytesIO()
     order.save(buf)
     assert buf.tell() > 0
+
+
+def test_word_list_follows_row_order_not_step() -> None:
+    assert acs.TEMPLATE_PATH.exists()
+    later_step = SimpleNamespace(
+        id="later",
+        job_title="Стоит первым в листе",
+        short_name="Первый П.",
+        status="pending",
+        sort_order=0,
+        step=2,
+        user=None,
+    )
+    earlier_step = SimpleNamespace(
+        id="earlier",
+        job_title="Стоит вторым в листе",
+        short_name="Второй В.",
+        status="pending",
+        sort_order=1,
+        step=1,
+        user=None,
+    )
+    row = SimpleNamespace(
+        order_number="заголовок листа",
+        order_date=None,
+        body_text="",
+        signers=[earlier_step, later_step],
+    )
+    doc = acs._build_sheet_document(row)
+    jobs = [r.cells[0].text for r in doc.tables[0].rows[1:]]
+    assert jobs[0].strip() == "Стоит первым в листе"
+    assert jobs[1].strip() == "Стоит вторым в листе"
 
 
 def test_pack_merges_order_docx_and_signed_sheet() -> None:

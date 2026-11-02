@@ -5,6 +5,7 @@ __pycache__/
 data/attachments/
 data/avatars/
 data/ack/
+data/otk_datasheets/
 data/approvals/
 data/backups/
 data/dimash_chat_files/
@@ -17,6 +18,7 @@ data/pr_kp/
 data/pr_payments/
 data/redline/
 data/rw/
+data/ta/
 data/ts/
 data/scheduler-status.json
 data/_*.txt

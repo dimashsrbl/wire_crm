@@ -40,7 +40,7 @@ from backend.models.orm import (
 )
 from backend.project_state_machine import TERMINAL_STATUSES, TRANSITIONS, check_status_permission
 from backend.services import notification_service as ns
-from backend.upload_security import remove_file, save_validated_upload
+from backend.upload_security import DOCUMENT_UPLOAD_SUFFIXES, remove_file, save_validated_upload
 
 ALLOWED_TYPES = {"department", "cross_department", "company", "product"}
 ALLOWED_VISIBILITY = {"department", "cross_department", "company"}
@@ -55,7 +55,7 @@ ALLOWED_COLORS = {"blue", "green", "amber", "rose", "slate"}
 FEED_REPLY_PREVIEW = 2
 FEED_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 FEED_ATTACHMENT_DIR = ROOT_DIR / "data" / "project_comments"
-FEED_ATTACHMENT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".csv", ".zip"}
+FEED_ATTACHMENT_SUFFIXES = set(DOCUMENT_UPLOAD_SUFFIXES) | {".txt", ".csv", ".zip"}
 FEED_ATTACHMENT_MAX_FILES = 10
 
 PROJECT_TEMPLATES = [

@@ -25,12 +25,12 @@ from backend.models.orm import (
 )
 from backend.services import pr_service as prs
 from backend.services.notification_service import notify
-from backend.upload_security import save_validated_upload
+from backend.upload_security import DOCUMENT_UPLOAD_SUFFIXES, save_validated_upload
 from backend.user_names import user_name_fields
 
 CHANGE_DIR = ROOT_DIR / "data" / "pr_change_requests"
 FILE_MAX_BYTES = 25 * 1024 * 1024
-FILE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".xlsx"}
+FILE_SUFFIXES = set(DOCUMENT_UPLOAD_SUFFIXES)
 FILE_TYPES = {"payment_file", "kp_file"}
 TEXT_TYPES = {"cost_code", "request_reason", "line_name", "line_spec", "line_qty", "line_unit", "line_price", "other"}
 CHANGE_TYPES = FILE_TYPES | TEXT_TYPES
@@ -354,7 +354,7 @@ def ensure_pending_change_notifications(db: Session) -> int:
     path, original_name, _mime, _size = save_validated_upload(file, dest, max_bytes=FILE_MAX_BYTES)
     if path.suffix.lower() not in FILE_SUFFIXES:
         path.unlink(missing_ok=True)
-        raise HTTPException(status_code=415, detail="Допустимы PDF, Office или изображение")
+        raise HTTPException(status_code=415, detail="Допустимы PDF, Word, Excel или изображение")
     rel = str(path.relative_to(ROOT_DIR)).replace("\\", "/")
     return rel, (original_name or path.name)[:256]
 

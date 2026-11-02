@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +15,40 @@ from backend.users import hash_password, verify_password
 
 ALLOWED_AVATAR_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 ALLOWED_AVATAR_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+# Браузеры/телефоны часто шлют алиасы или пустой/octet-stream Content-Type.
+AVATAR_MIME_ALIASES = {
+    "image/jpg": "image/jpeg",
+    "image/pjpeg": "image/jpeg",
+    "image/x-png": "image/png",
+}
+AVATAR_MAGIC_EXT = (
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+    (b"GIF87a", ".gif"),
+    (b"GIF89a", ".gif"),
+)
+
+
+def _normalize_avatar_mime(raw: str | None) -> str:
+    mime = (raw or "").split(";")[0].strip().lower()
+    return AVATAR_MIME_ALIASES.get(mime, mime)
+
+
+def _detect_avatar_ext(header: bytes) -> str | None:
+    for magic, ext in AVATAR_MAGIC_EXT:
+        if header.startswith(magic):
+            return ext
+    if header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        return ".webp"
+    return None
 
 
 def avatar_url_for(user: User | None) -> str | None:
     if not user or not user.avatar_path:
         return None
-    return f"/api/profile/avatar/{user.id}"
+    # cache-bust: имя файла меняется при каждой загрузке
+    name = Path(user.avatar_path).name
+    return f"/api/profile/avatar/{user.id}?v={name}"
 
 
 def profile_card_dict(user: User) -> dict[str, Any]:
@@ -90,9 +119,45 @@ def update_own_profile(
 
 def save_avatar(db: Session, user: User, file: UploadFile) -> User:
     settings = get_settings()
-    mime = (file.content_type or "").split(";")[0].strip().lower()
+    header = file.file.read(8192)
+    file.file.seek(0)
+    detected_ext = _detect_avatar_ext(header)
+    mime = _normalize_avatar_mime(file.content_type)
     if mime not in ALLOWED_AVATAR_MIMES:
-        raise HTTPException(status_code=400, detail="Допустимы изображения JPEG, PNG, WebP или GIF")
+        if detected_ext and mime in {"", "application/octet-stream", "binary/octet-stream"}:
+            mime = {
+                ".jpg": "image/jpeg",
+                ".png": "image/png",
+                ".gif": "image/gif",
+                ".webp": "image/webp",
+            }[detected_ext]
+        elif detected_ext and mime.startswith("image/"):
+            # нестандартный image/* при валидном содержимом
+            mime = {
+                ".jpg": "image/jpeg",
+                ".png": "image/png",
+                ".gif": "image/gif",
+                ".webp": "image/webp",
+            }[detected_ext]
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Допустимы изображения JPEG, PNG, WebP или GIF (не HEIC/HEIF)",
+            )
+
+    # Гарантируем расширение для валидатора вложений (телефоны иногда шлют без него).
+    orig_name = Path(file.filename or "avatar").name
+    orig_ext = Path(orig_name).suffix.lower()
+    if orig_ext == ".jpeg":
+        orig_ext = ".jpg"
+    if orig_ext not in ALLOWED_AVATAR_EXTS:
+        orig_ext = detected_ext or {
+            "image/jpeg": ".jpg",
+            "image/png": ".png",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }.get(mime, ".jpg")
+        file.filename = f"avatar{orig_ext}"
 
     max_bytes = settings.wiretech_max_avatar_mb * 1024 * 1024
     dest_dir = settings.avatars_path
@@ -102,7 +167,8 @@ def save_avatar(db: Session, user: User, file: UploadFile) -> User:
         raise HTTPException(status_code=415, detail="Допустимы изображения JPEG, PNG, WebP или GIF")
 
     ext = ".jpg" if path.suffix.lower() == ".jpeg" else path.suffix.lower()
-    stored_name = f"{user.id.hex}{ext}"
+    # Уникальное имя — чтобы браузер не показывал старый кэш аватара.
+    stored_name = f"{user.id.hex}_{uuid.uuid4().hex[:10]}{ext}"
     final_path = dest_dir / stored_name
     if final_path.exists() and final_path != path:
         remove_file(final_path)

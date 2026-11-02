@@ -613,7 +613,7 @@ def _collect_for_members(db: Session, member_ids: set[uuid.UUID]) -> dict[uuid.U
                     kind="pr",
                     entity_id=pr.id,
                     number=pr.number,
-                    title=line.description or pr.number,
+                    title=line.item_name or pr.number,
                     role="Логистика",
                     status=line.logistics_status or pr.status,
                     status_label=line.logistics_status or pr.status,
@@ -681,3 +681,112 @@ def workload(db: Session, user: dict[str, Any], department_id: uuid.UUID | None 
         "kind_labels": KIND_LABELS,
         "can_reassign": can_reassign,
     }
+
+
+_REPORT_KINDS = ("request", "ncr", "mr", "dr", "dwg", "rw", "wh", "pr")
+
+
+def workload_report(
+    db: Session, user: dict[str, Any], department_id: uuid.UUID | None = None
+) -> dict[str, Any]:
+    """Снимок текущей нагрузки: кто из отдела на каких формах. Не зависит от периода заявок."""
+    _require_access(db, user)
+    allowed = allowed_department_ids(db, user)
+    if department_id is not None:
+        if department_id not in allowed:
+            raise HTTPException(status_code=403, detail="Нет доступа к этому отделу")
+        dept_ids = [department_id]
+    else:
+        dept_ids = list(allowed)
+    depts = {
+        row.id: row
+        for row in db.scalars(select(Department).where(Department.id.in_(dept_ids))).all()
+    } if dept_ids else {}
+
+    members: list[User] = []
+    dept_of: dict[uuid.UUID, uuid.UUID] = {}
+    for dept_id in dept_ids:
+        for member in _dept_members(db, dept_id):
+            if member.id in dept_of:
+                continue
+            members.append(member)
+            dept_of[member.id] = dept_id
+
+    by_user = _collect_for_members(db, set(dept_of))
+    by_kind = {kind: 0 for kind in _REPORT_KINDS}
+    employees: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = []
+    for member in members:
+        names = user_name_fields(member)
+        person = names["short_name"] or member.display_name
+        dept = depts.get(dept_of.get(member.id))
+        dept_name = dept.name if dept else ""
+        counts = {kind: 0 for kind in _REPORT_KINDS}
+        for item in by_user.get(member.id, []):
+            kind = item.get("kind") or ""
+            if kind in counts:
+                counts[kind] += 1
+                by_kind[kind] += 1
+            items.append(
+                {
+                    "employee": person,
+                    "job_title": member.job_title or "",
+                    "department": dept_name,
+                    "kind": kind,
+                    "kind_label": item.get("kind_label") or KIND_LABELS.get(kind, kind),
+                    "number": item.get("number") or "",
+                    "role": item.get("role") or "",
+                    "status": item.get("status_label") or item.get("status") or "",
+                    "title": item.get("title") or "",
+                }
+            )
+        employees.append(
+            {
+                "name": person,
+                "job_title": member.job_title or "",
+                "department": dept_name,
+                "total": sum(counts.values()),
+                **counts,
+            }
+        )
+    employees.sort(key=lambda row: (-row["total"], row["department"], row["name"]))
+    items.sort(key=lambda row: (row["department"], row["employee"], row["kind_label"], row["number"]))
+    return {
+        "summary": {
+            "employees": len(employees),
+            "assignments": sum(by_kind.values()),
+            "by_kind": [
+                {"kind": kind, "label": KIND_LABELS.get(kind, kind), "count": by_kind[kind]}
+                for kind in _REPORT_KINDS
+                if by_kind[kind]
+            ],
+        },
+        "employees": employees,
+        "items": items,
+    }
+
+
+def workload_report_csv(report: dict[str, Any]) -> str:
+    import csv
+    import io
+
+    output = io.StringIO()
+    output.write("\ufeff")
+    writer = csv.writer(output)
+    writer.writerow(["Сотрудник", "Должность", "Отдел", "Форма", "Номер", "Роль", "Статус", "Тема"])
+    for row in report.get("items") or []:
+        writer.writerow(
+            [
+                row.get("employee") or "",
+                row.get("job_title") or "",
+                row.get("department") or "",
+                row.get("kind_label") or "",
+                row.get("number") or "",
+                row.get("role") or "",
+                row.get("status") or "",
+                row.get("title") or "",
+            ]
+        )
+    if not report.get("items"):
+        writer.writerow(["Нет активных назначений"])
+    return output.getvalue()

@@ -64,6 +64,8 @@ def _pr_inbox_item(pr: dict) -> dict:
         "is_initiator": bool(pr.get("is_initiator")),
         "creator_id": pr.get("creator_id") or creator.get("id"),
         "initiator_name": creator.get("short_name") or creator.get("display_name"),
+        "buyer_id": pr.get("buyer_id"),
+        "buyer_name": pr.get("buyer_name"),
         "updated_at": pr.get("updated_at") or pr.get("created_at"),
         "created_at": pr.get("created_at"),
         "lines_count": pr.get("lines_count") or 0,
@@ -173,6 +175,34 @@ def inbox_all(request: Request, db: Session = Depends(get_db)):
         from backend.services import ack_service as ack_svc
 
         items.extend(ack_svc.list_acks_for_inbox(db, user))
+    except Exception:
+        pass
+
+    try:
+        from backend.services import ecp_service as ecp_svc
+
+        items.extend(ecp_svc.list_ecps_for_inbox(db, user))
+    except Exception:
+        pass
+
+    try:
+        from backend.services import devcon_service as devcon_svc
+
+        items.extend(devcon_svc.list_devcons_for_inbox(db, user))
+    except Exception:
+        pass
+
+    try:
+        from backend.services import transfer_act_service as ta_svc
+
+        items.extend(ta_svc.list_for_inbox(db, user))
+    except Exception:
+        pass
+
+    try:
+        from backend.services import incoming_check_service as ic_svc
+
+        items.extend(ic_svc.list_for_inbox(db, user))
     except Exception:
         pass
 

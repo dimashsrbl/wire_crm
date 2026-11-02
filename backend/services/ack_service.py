@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend.config import ROOT_DIR
-from backend.models.orm import AckFile, AckSheet, AckSigner, User
+from backend.models.orm import AckFile, AckSheet, AckSigner, ChatChannel, ChatMessage, Notification, User
 from backend.services.notification_service import notify
 from backend.signature_font import set_docx_cell_signature
 from backend.timeutil import fmt_date_ru
@@ -29,7 +29,12 @@ from backend.user_names import user_name_fields
 
 ACK_DIR = ROOT_DIR / "data" / "ack"
 ACK_MAX_BYTES = 25 * 1024 * 1024
+ACK_ZIP_MAX_BYTES = 200 * 1024 * 1024
 TEMPLATE_PATH = ROOT_DIR / "data" / "docs" / "ЛИСТ ОЗНАКОМЛЕНИЯ.docx"
+# Генеральный директор, технический директор и финансовый директор
+# подписывают лист на бумаге и не блокируют цепочку в системе.
+PAPER_SIGN_LOGINS = frozenset({"khamzin.d", "aliyev.a", "bilyalova.a"})
+_PAPER_UNBLOCKED: set[str] = set()
 # Форматы проверяет общая загрузка: Word, Excel, PDF, изображения и остальные разрешённые документы.
 
 STATUS_LABELS = {
@@ -109,6 +114,20 @@ def _can_edit_draft(db: Session, user: dict[str, Any], row: AckSheet) -> bool:
     return uuid.UUID(user["id"]) == row.creator_id
 
 
+def _can_arrange(db: Session, user: dict[str, Any], row: AckSheet) -> bool:
+    """Ступени и порядок строк: инициатор, пока лист не закрыт."""
+    if row.status not in {"draft", "circulating"}:
+        return False
+    if _is_privileged(user):
+        return True
+    return uuid.UUID(user["id"]) == row.creator_id
+
+
+def _signers_in_sheet_order(row: AckSheet) -> list[AckSigner]:
+    """Порядок строк на странице и в Word — как расставил инициатор, не по ступени."""
+    return sorted(row.signers, key=lambda signer: (signer.sort_order, str(getattr(signer, "id", ""))))
+
+
 def _signer_step(signer: AckSigner) -> int:
     try:
         number = int(getattr(signer, "step", 1) or 1)
@@ -117,15 +136,43 @@ def _signer_step(signer: AckSigner) -> int:
     return number if number >= 1 else 1
 
 
+def _signer_login(signer: AckSigner) -> str:
+    user = getattr(signer, "user", None)
+    return (getattr(user, "login", None) or "").strip().lower()
+
+
+def _is_paper_signer(signer: AckSigner) -> bool:
+    return _signer_login(signer) in PAPER_SIGN_LOGINS
+
+
+def _system_signers(row: AckSheet) -> list[AckSigner]:
+    return [signer for signer in row.signers if not _is_paper_signer(signer)]
+
+
+def _system_signers_done(row: AckSheet) -> bool:
+    if not row.signers:
+        return False
+    system = _system_signers(row)
+    if not system:
+        return True
+    return all(signer.status == "approved" for signer in system)
+
+
 def _active_step(row: AckSheet) -> int | None:
-    """Текущая ступень: минимальный номер среди тех, кто ещё не отметил."""
-    open_steps = [_signer_step(s) for s in row.signers if s.status != "approved"]
+    """Текущая ступень среди тех, кто подписывает в системе."""
+    open_steps = [
+        _signer_step(signer)
+        for signer in _system_signers(row)
+        if signer.status != "approved"
+    ]
     if not open_steps:
         return None
     return min(open_steps)
 
 
 def _is_current_signer(row: AckSheet, signer: AckSigner) -> bool:
+    if _is_paper_signer(signer):
+        return False
     step = _active_step(row)
     return step is not None and signer.status == "pending" and _signer_step(signer) == step
 
@@ -234,6 +281,11 @@ def _signer_dict(user: dict[str, Any], row: AckSheet, s: AckSigner) -> dict[str,
         "sort_order": s.sort_order,
         "step": _signer_step(s),
         "status": s.status,
+        "status_label": (
+            "ознакомлен" if s.status == "approved"
+            else "на бумаге" if _is_paper_signer(s) else "ожидает"
+        ),
+        "paper_sign": _is_paper_signer(s),
         "comment": s.comment or "",
         "decided_at": _fmt_dt(s.decided_at),
         "can_approve": current and (s.user_id == uid or _is_privileged(user)),
@@ -271,7 +323,7 @@ def _ack_dict(db: Session, user: dict[str, Any], row: AckSheet) -> dict[str, Any
         "current_step": _active_step(row) if row.status == "circulating" else None,
         "signers": [
             _signer_dict(user, row, s)
-            for s in sorted(row.signers, key=lambda x: (_signer_step(x), x.sort_order))
+            for s in _signers_in_sheet_order(row)
         ],
         "signed_count": signed,
         "signers_count": total,
@@ -280,9 +332,15 @@ def _ack_dict(db: Session, user: dict[str, Any], row: AckSheet) -> dict[str, Any
         "created_at": _fmt_dt(row.created_at),
         "updated_at": _fmt_dt(row.updated_at),
         "can_edit": _can_edit_draft(db, user, row),
+        "can_arrange": _can_arrange(db, user, row),
         "can_submit": _can_edit_draft(db, user, row),
+        "can_unlock_edit": _can_unlock_edit(user, row),
+        "edit_reason": getattr(row, "edit_reason", None) or "",
+        "edited_at": _fmt_dt(getattr(row, "edited_at", None)),
         "can_approve": bool(mine) or (
-            _is_privileged(user) and row.status == "circulating" and any(s.status == "pending" for s in row.signers)
+            _is_privileged(user)
+            and row.status == "circulating"
+            and any(s.status == "pending" and not _is_paper_signer(s) for s in row.signers)
         ),
         "my_pending": bool(mine) or (row.status == "draft" and row.creator_id == uid),
         "my_pending_step": (
@@ -292,8 +350,18 @@ def _ack_dict(db: Session, user: dict[str, Any], row: AckSheet) -> dict[str, Any
         ),
         "can_export": True,
         "can_export_pack": row.status == "closed" and bool(_sheet_file_entries(row)),
-        "can_delete": user.get("role") == "admin" and row.status == "draft",
+        "can_delete": _can_withdraw(user, row),
+        **_ack_datasheet_flags(db, user, row),
     }
+
+
+def _ack_datasheet_flags(db: Session, user: dict[str, Any], row: AckSheet) -> dict[str, Any]:
+    try:
+        from backend.services import otk_datasheet_service as otk_ds
+
+        return otk_ds.ack_datasheet_flags(db, user, row)
+    except Exception:
+        return {"can_send_to_datasheets": False, "datasheet_sent_file_ids": []}
 
 
 def meta(db: Session, user: dict[str, Any]) -> dict[str, Any]:
@@ -327,6 +395,7 @@ def meta(db: Session, user: dict[str, Any]) -> dict[str, Any]:
 def list_acks(db: Session, user: dict[str, Any]) -> list[dict[str, Any]]:
     if not can_access_ack(db, user):
         raise HTTPException(status_code=403, detail="Нет доступа")
+    _settle_paper_sheets(db)
     rows = (
         db.scalars(
             select(AckSheet)
@@ -341,6 +410,7 @@ def list_acks(db: Session, user: dict[str, Any]) -> list[dict[str, Any]]:
 
 def list_acks_for_inbox(db: Session, user: dict[str, Any]) -> list[dict[str, Any]]:
     uid = uuid.UUID(user["id"])
+    _settle_paper_sheets(db)
     rows = (
         db.scalars(
             select(AckSheet)
@@ -380,6 +450,7 @@ def list_acks_for_inbox(db: Session, user: dict[str, Any]) -> list[dict[str, Any
 
 
 def get_ack(db: Session, user: dict[str, Any], ack_id: uuid.UUID) -> dict[str, Any]:
+    _settle_paper_sheets(db)
     row = _load(db, ack_id)
     if not _can_view(db, user, row):
         raise HTTPException(status_code=403, detail="Нет доступа")
@@ -409,9 +480,21 @@ def create_ack(db: Session, user: dict[str, Any], body: dict[str, Any] | None = 
 
 def update_ack(db: Session, user: dict[str, Any], ack_id: uuid.UUID, body: dict[str, Any] | None = None) -> dict[str, Any]:
     row = _load(db, ack_id)
-    if not _can_edit_draft(db, user, row):
-        raise HTTPException(status_code=403, detail="Редактировать можно только черновик")
     body = body or {}
+    if not _can_edit_draft(db, user, row):
+        if not (_can_arrange(db, user, row) and "signer_jobs" in body):
+            raise HTTPException(status_code=403, detail="Редактировать можно только черновик")
+        before = _eligible_signer_ids(row)
+        _apply_signer_steps(row, body.get("signer_jobs"))
+        _notify_newly_eligible(
+            db,
+            row,
+            before,
+            user.get("display_name") or user.get("login") or "",
+        )
+        row.updated_at = _now()
+        db.commit()
+        return get_ack(db, user, ack_id)
     if "order_number" in body or "heading" in body:
         row.order_number = _clean(body.get("heading", body.get("order_number")), 512)
         # Полный заголовок больше не собирается из даты.
@@ -451,6 +534,60 @@ def _apply_signer_jobs(row: AckSheet, items: list[Any] | None) -> None:
             signer.job_title = _clean(item.get("job_title"), 256)
         if "step" in item:
             signer.step = _parse_step(item.get("step"))
+
+
+def _apply_signer_steps(row: AckSheet, items: list[Any] | None) -> None:
+    by_id = {s.id: s for s in row.signers}
+    for item in items or []:
+        if not isinstance(item, dict) or "step" not in item:
+            continue
+        try:
+            sid = uuid.UUID(str(item.get("id") or item.get("signer_id") or ""))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Некорректный сотрудник") from exc
+        signer = by_id.get(sid)
+        if signer:
+            signer.step = _parse_step(item.get("step"))
+
+
+def _eligible_signer_ids(row: AckSheet) -> set[uuid.UUID]:
+    step = _active_step(row)
+    if row.status != "circulating" or step is None:
+        return set()
+    return {
+        signer.user_id
+        for signer in row.signers
+        if signer.status == "pending"
+        and not _is_paper_signer(signer)
+        and _signer_step(signer) == step
+    }
+
+
+def _notify_newly_eligible(
+    db: Session, row: AckSheet, before: set[uuid.UUID], who: str
+) -> None:
+    step = _active_step(row)
+    fresh = _eligible_signer_ids(row) - before
+    if step is None or not fresh:
+        return
+    heading = sheet_heading(row) or row.number
+    has_file = bool(_sheet_file_entries(row))
+    for signer in row.signers:
+        if signer.user_id not in fresh or _is_paper_signer(signer):
+            continue
+        if has_file:
+            note = f"{who} направил документ «{heading}». Ваша ступень {step}. Скачайте файлы и нажмите «Ознакомлен»."
+        else:
+            note = f"{who} направил лист ознакомления «{heading}». Ваша ступень {step}. Нажмите «Ознакомлен»."
+        notify(
+            db,
+            user_id=signer.user_id,
+            ntype="ack",
+            title=f"{row.number}: ознакомление, ступень {step}",
+            body=note,
+            entity_type="ack",
+            entity_id=str(row.id),
+        )
 
 
 def _add_signer_row(db: Session, row: AckSheet, item: dict[str, Any]) -> AckSigner:
@@ -533,8 +670,8 @@ def reorder_signers(
 ) -> dict[str, Any]:
     """Порядок строк в листе и в Word: сверху вниз, как прислал клиент."""
     row = _load(db, ack_id)
-    if not _can_edit_draft(db, user, row):
-        raise HTTPException(status_code=403, detail="Порядок можно менять только в черновике")
+    if not _can_arrange(db, user, row):
+        raise HTTPException(status_code=403, detail="Менять порядок строк может инициатор, пока лист не закрыт")
     by_id = {s.id: s for s in row.signers}
     parsed: list[uuid.UUID] = []
     for raw in signer_ids or []:
@@ -557,7 +694,10 @@ def upload_order(db: Session, user: dict[str, Any], ack_id: uuid.UUID, file: Upl
         raise HTTPException(status_code=403, detail="Файлы можно добавлять только в черновике")
     dest = ACK_DIR / str(row.id)
     dest.mkdir(parents=True, exist_ok=True)
-    path, original_name, _mime, _size = save_validated_upload(file, dest, max_bytes=ACK_MAX_BYTES)
+    is_zip = Path(file.filename or "").suffix.lower() == ".zip"
+    path, original_name, _mime, _size = save_validated_upload(
+        file, dest, max_bytes=ACK_ZIP_MAX_BYTES if is_zip else ACK_MAX_BYTES
+    )
     stored = AckFile(
         sheet_id=row.id,
         sort_order=max((f.sort_order for f in _sorted_files(row)), default=-1) + 1,
@@ -571,6 +711,9 @@ def upload_order(db: Session, user: dict[str, Any], ack_id: uuid.UUID, file: Upl
     _sync_primary_file(row)
     row.updated_at = _now()
     db.commit()
+    from backend.integration.document_ingest import schedule_ingest
+
+    schedule_ingest(stored.id, path, stored.original_name, row.number)
     return get_ack(db, user, ack_id)
 
 
@@ -581,6 +724,7 @@ def delete_order_file(db: Session, user: dict[str, Any], ack_id: uuid.UUID, file
     stored = next((f for f in _sorted_files(row) if f.id == file_id), None)
     if not stored:
         raise HTTPException(status_code=404, detail="Файл не найден")
+    removed_id = stored.id
     remove_file(ROOT_DIR / stored.path)
     row.files.remove(stored)
     db.delete(stored)
@@ -588,6 +732,9 @@ def delete_order_file(db: Session, user: dict[str, Any], ack_id: uuid.UUID, file
     _sync_primary_file(row)
     row.updated_at = _now()
     db.commit()
+    from backend.integration.document_ingest import schedule_delete
+
+    schedule_delete(removed_id)
     return get_ack(db, user, ack_id)
 
 
@@ -595,6 +742,7 @@ def delete_order(db: Session, user: dict[str, Any], ack_id: uuid.UUID) -> dict[s
     row = _load(db, ack_id)
     if not _can_edit_draft(db, user, row):
         raise HTTPException(status_code=403, detail="Файлы можно убрать только в черновике")
+    removed_ids = [stored.id for stored in _sorted_files(row)]
     for stored in list(_sorted_files(row)):
         remove_file(ROOT_DIR / stored.path)
         db.delete(stored)
@@ -605,6 +753,10 @@ def delete_order(db: Session, user: dict[str, Any], ack_id: uuid.UUID) -> dict[s
     row.order_file_name = None
     row.updated_at = _now()
     db.commit()
+    from backend.integration.document_ingest import schedule_delete
+
+    for removed_id in removed_ids:
+        schedule_delete(removed_id)
     return get_ack(db, user, ack_id)
 
 
@@ -669,9 +821,88 @@ def submit_ack(
     for s in row.signers:
         s.status = "pending"
         s.decided_at = None
-    _notify_step(db, row, _active_step(row), user.get("display_name") or user.get("login") or "")
+    who = user.get("display_name") or user.get("login") or ""
+    _notify_step(db, row, _active_step(row), who)
+    _notify_paper_signers(db, row, who)
+    _close_when_system_done(db, row, who)
     db.commit()
     return get_ack(db, user, ack_id)
+
+
+def _notify_paper_signers(db: Session, row: AckSheet, who: str) -> None:
+    heading = sheet_heading(row) or row.number
+    for signer in row.signers:
+        if not _is_paper_signer(signer):
+            continue
+        notify(
+            db,
+            user_id=signer.user_id,
+            ntype="ack",
+            title=f"{row.number}: лист на подпись",
+            body=(
+                f"{who} направил «{heading}». Подпись ставится на бумажном листе, "
+                "в системе нажимать «Ознакомлен» не нужно."
+            ),
+            entity_type="ack",
+            entity_id=str(row.id),
+        )
+
+
+def _close_when_system_done(db: Session, row: AckSheet, who: str) -> bool:
+    if row.status != "circulating" or not _system_signers_done(row):
+        return False
+    row.status = "closed"
+    row.closed_at = _now()
+    heading = sheet_heading(row) or row.number
+    if row.creator_id:
+        notify(
+            db,
+            user_id=row.creator_id,
+            ntype="ack",
+            title=f"{row.number}: все ознакомились",
+            body=(
+                f"«{heading}»: все, кто подписывает в системе, ознакомились. "
+                "Руководство подписывает лист на бумаге."
+                if any(_is_paper_signer(s) for s in row.signers)
+                else f"«{heading}»: все сотрудники из списка ознакомились."
+            ),
+            entity_type="ack",
+            entity_id=str(row.id),
+        )
+    try:
+        from backend.services import otk_datasheet_service as otk_ds
+
+        otk_ds.notify_otk_head_after_ack_closed(db, row)
+    except Exception:
+        pass
+    return True
+
+
+def _settle_paper_sheets(db: Session) -> None:
+    rows = db.scalars(
+        select(AckSheet).options(*_load_options()).where(AckSheet.status == "circulating")
+    ).unique().all()
+    changed = False
+    for row in rows:
+        if _close_when_system_done(db, row, "Система"):
+            changed = True
+            continue
+        step = _active_step(row)
+        paper_steps = [
+            _signer_step(signer)
+            for signer in row.signers
+            if _is_paper_signer(signer) and signer.status != "approved"
+        ]
+        if step is None or not paper_steps or min(paper_steps) >= step:
+            continue
+        key = f"{row.id}:{step}"
+        if key in _PAPER_UNBLOCKED:
+            continue
+        _PAPER_UNBLOCKED.add(key)
+        _notify_step(db, row, step, "Система")
+        changed = True
+    if changed:
+        db.commit()
 
 
 def _notify_step(db: Session, row: AckSheet, step: int | None, who: str) -> None:
@@ -680,7 +911,7 @@ def _notify_step(db: Session, row: AckSheet, step: int | None, who: str) -> None
     heading = sheet_heading(row) or row.number
     has_file = bool(_sheet_file_entries(row))
     for signer in row.signers:
-        if signer.status != "pending" or _signer_step(signer) != step:
+        if signer.status != "pending" or _signer_step(signer) != step or _is_paper_signer(signer):
             continue
         if has_file:
             note = f"{who} направил документ «{heading}». Ваша ступень {step}. Скачайте файлы и нажмите «Ознакомлен»."
@@ -732,19 +963,7 @@ def approve_ack(
     if next_step is not None and next_step != finished_step:
         _notify_step(db, row, next_step, mine.short_name or "Сотрудник")
 
-    if all(s.status == "approved" for s in row.signers):
-        row.status = "closed"
-        row.closed_at = _now()
-        notify(
-            db,
-            user_id=row.creator_id,
-            ntype="ack",
-            title=f"{row.number}: все ознакомились",
-            body=f"Все указанные сотрудники подписали лист «{sheet_heading(row) or row.number}».",
-            entity_type="ack",
-            entity_id=str(row.id),
-        )
-    else:
+    if not _close_when_system_done(db, row, mine.short_name or "Сотрудник"):
         notify(
             db,
             user_id=row.creator_id,
@@ -758,20 +977,134 @@ def approve_ack(
     return get_ack(db, user, ack_id)
 
 
-def delete_ack(db: Session, user: dict[str, Any], ack_id: uuid.UUID) -> None:
-    if user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Удаляет только администратор")
+def _can_withdraw(user: dict[str, Any], row: AckSheet) -> bool:
+    if user.get("role") == "admin":
+        return True
+    try:
+        return uuid.UUID(str(user.get("id"))) == row.creator_id
+    except (TypeError, ValueError):
+        return False
+
+
+def _can_unlock_edit(user: dict[str, Any], row: AckSheet) -> bool:
+    """Инициатор или админ может вернуть лист в черновик для правок файлов и текста."""
+    if row.status not in {"circulating", "closed"}:
+        return False
+    if user.get("role") == "admin":
+        return True
+    try:
+        return uuid.UUID(str(user.get("id"))) == row.creator_id
+    except (TypeError, ValueError):
+        return False
+
+
+def unlock_edit_ack(
+    db: Session,
+    user: dict[str, Any],
+    ack_id: uuid.UUID,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     row = _load(db, ack_id)
-    if row.status != "draft":
-        raise HTTPException(status_code=400, detail="Удалить можно только черновик")
+    if not _can_unlock_edit(user, row):
+        raise HTTPException(status_code=403, detail="Редактировать может инициатор или администратор")
+    reason = _clean((body or {}).get("reason") or (body or {}).get("edit_reason"), 2000)
+    if not reason:
+        raise HTTPException(status_code=400, detail="Укажите причину редактирования")
+    heading = sheet_heading(row) or row.number
+    who = user.get("display_name") or user.get("login") or "Инициатор"
+    for signer in row.signers:
+        if _is_paper_signer(signer):
+            continue
+        signer.status = "pending"
+        signer.comment = None
+        signer.decided_at = None
+    row.status = "draft"
+    row.submitted_at = None
+    row.closed_at = None
+    row.edit_reason = reason
+    row.edited_at = _now()
+    row.updated_at = row.edited_at
+    notify(
+        db,
+        user_id=row.creator_id,
+        ntype="ack",
+        title=f"{row.number}: открыто редактирование",
+        body=f"Причина: {reason}",
+        entity_type="ack",
+        entity_id=str(row.id),
+    )
+    seen: set[uuid.UUID] = {row.creator_id}
+    for signer in row.signers:
+        if signer.user_id in seen or _is_paper_signer(signer):
+            continue
+        seen.add(signer.user_id)
+        notify(
+            db,
+            user_id=signer.user_id,
+            ntype="ack",
+            title=f"{row.number}: документ изменится",
+            body=f"{who} вернул лист «{heading}» на правку. Причина: {reason}. После правок лист отправят снова.",
+            entity_type="ack",
+            entity_id=str(row.id),
+        )
+    db.commit()
+    return get_ack(db, user, ack_id)
+
+
+def delete_ack(db: Session, user: dict[str, Any], ack_id: uuid.UUID) -> None:
+    row = _load(db, ack_id)
+    if not _can_withdraw(user, row):
+        raise HTTPException(status_code=403, detail="Отозвать лист может инициатор или администратор")
+    heading = sheet_heading(row) or row.number
+    number = row.number
+    status = row.status
+    signer_ids = [signer.user_id for signer in row.signers]
+    try:
+        actor_id = uuid.UUID(str(user.get("id")))
+    except (TypeError, ValueError):
+        actor_id = None
+
     seen: set[str] = set()
     for stored in list(getattr(row, "files", None) or []):
         seen.add(stored.path)
         remove_file(ROOT_DIR / stored.path)
     if row.order_file_path and row.order_file_path not in seen:
         remove_file(ROOT_DIR / row.order_file_path)
+
+    channel = db.scalar(
+        select(ChatChannel)
+        .where(ChatChannel.entity_type == "ack", ChatChannel.entity_id == row.id)
+        .options(selectinload(ChatChannel.messages).selectinload(ChatMessage.attachments))
+    )
+    if channel:
+        for message in channel.messages:
+            for attachment in message.attachments:
+                remove_file(ROOT_DIR / attachment.path)
+        db.delete(channel)
+
+    db.query(Notification).filter(
+        Notification.entity_type == "ack",
+        Notification.entity_id == str(row.id),
+    ).delete(synchronize_session=False)
+
+    if status != "draft":
+        who = user.get("display_name") or user.get("login") or "Инициатор"
+        for uid in signer_ids:
+            if not uid or uid == actor_id:
+                continue
+            notify(
+                db,
+                user_id=uid,
+                ntype="ack",
+                title=f"{number}: лист отозван",
+                body=f"{who} отозвал лист «{heading}». Ознакомление больше не требуется.",
+            )
+
     db.delete(row)
     db.commit()
+    folder = ACK_DIR / str(ack_id)
+    if folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
 
 
 def _set_run_tnr(run, *, size: float = 10.0, bold: bool | None = None) -> None:
@@ -845,7 +1178,7 @@ def _build_sheet_document(row: AckSheet) -> Document:
 
     if doc.tables:
         table = doc.tables[0]
-        signers = sorted(row.signers, key=lambda x: (_signer_step(x), x.sort_order))
+        signers = _signers_in_sheet_order(row)
         _ensure_data_rows(table, len(signers))
         for i, signer in enumerate(signers):
             cells = table.rows[1 + i].cells

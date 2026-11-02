@@ -24,12 +24,12 @@ from backend.models.orm import (
 from backend.services import approval_service as approvals
 from backend.services import pr_service as prs
 from backend.services.notification_service import notify
-from backend.upload_security import remove_file, save_validated_upload
+from backend.upload_security import DOCUMENT_UPLOAD_SUFFIXES, remove_file, save_validated_upload
 from backend.user_names import user_name_fields
 
 PAYMENT_DIR = ROOT_DIR / "data" / "pr_payments"
 PAYMENT_MAX_BYTES = 25 * 1024 * 1024
-PAYMENT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".xlsx"}
+PAYMENT_SUFFIXES = set(DOCUMENT_UPLOAD_SUFFIXES)
 ACCOUNTANT_POSITION_CODE = "head_of_finance"
 OFFICE_MANAGER_POSITION_CODE = "office_manager"
 ACCOUNTANT_TITLE_HINTS = (
@@ -732,7 +732,7 @@ def _save_file(payment_id: uuid.UUID, file: UploadFile, label: str) -> tuple[str
     path, original_name, _mime, size = save_validated_upload(file, dest, max_bytes=PAYMENT_MAX_BYTES)
     if path.suffix.lower() not in PAYMENT_SUFFIXES:
         remove_file(path)
-        raise HTTPException(status_code=415, detail=f"{label}: допустимы PDF, Office или изображение")
+        raise HTTPException(status_code=415, detail=f"{label}: допустимы PDF, Word, Excel или изображение")
     rel = str(path.relative_to(ROOT_DIR)).replace("\\", "/")
     return rel, (original_name or path.name)[:256], int(size or 0)
 
@@ -869,6 +869,10 @@ def create_payment(
             entity_id=str(row.id),
         )
     db.commit()
+    from backend.integration.document_ingest import schedule_ingest
+
+    for att in db.scalars(select(PrPaymentAttachment).where(PrPaymentAttachment.payment_id == payment.id)).all():
+        schedule_ingest(att.id, ROOT_DIR / att.path, att.name, row.number)
     return payments_view(db, user, pr_id)
 
 
@@ -922,6 +926,11 @@ def attach_receipt(
         entity_id=str(p.requisition_id),
     )
     db.commit()
+    from backend.integration.document_ingest import schedule_ingest
+
+    for att in db.scalars(select(PrPaymentAttachment).where(PrPaymentAttachment.payment_id == p.id, PrPaymentAttachment.kind == "receipt")).all():
+        number = p.requisition.number if p.requisition else ""
+        schedule_ingest(att.id, ROOT_DIR / att.path, att.name, number)
     return _payment_dict(db, user, _get_payment(db, payment_id))
 
 

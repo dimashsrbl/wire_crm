@@ -23,7 +23,7 @@ from backend.models.orm import (
     User,
 )
 from backend.services.notification_service import notify
-from backend.upload_security import remove_file, save_validated_upload
+from backend.upload_security import DOCUMENT_UPLOAD_SUFFIXES, remove_file, save_validated_upload
 from backend.user_names import format_short_name, user_name_fields
 
 STAMP_MAX_BYTES = 5 * 1024 * 1024
@@ -1365,7 +1365,7 @@ def upload_stamp(
 
 
 ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
-ATTACHMENT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".xlsx"}
+ATTACHMENT_SUFFIXES = set(DOCUMENT_UPLOAD_SUFFIXES)
 
 
 def upload_attachment(
@@ -1384,7 +1384,7 @@ def upload_attachment(
         path, original_name, _mime, size = save_validated_upload(file, dest, max_bytes=ATTACHMENT_MAX_BYTES)
         if path.suffix.lower() not in ATTACHMENT_SUFFIXES:
             remove_file(path)
-            raise HTTPException(status_code=415, detail="Допустимы PDF, Office или изображение")
+            raise HTTPException(status_code=415, detail="Допустимы PDF, Word, Excel или изображение")
         rel = str(path.relative_to(ROOT_DIR)).replace("\\", "/")
         name = (original_name or path.name)[:256]
         db.add(

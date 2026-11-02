@@ -124,7 +124,18 @@ def list_month(db: Session, user: dict[str, Any], *, year: int, month: int) -> d
         .where(ConferenceBooking.start_at >= start, ConferenceBooking.start_at < end)
         .order_by(ConferenceBooking.start_at)
     ).unique().all()
-    items = [_booking_dict(r, user) for r in rows]
+    from backend.services.meeting_service import meetings_by_booking
+
+    meetings = meetings_by_booking(db, [r.id for r in rows])
+    items = []
+    for r in rows:
+        item = _booking_dict(r, user)
+        meeting = meetings.get(r.id)
+        if meeting:
+            item["meeting_id"] = str(meeting.id)
+            item["meeting_participants"] = len(meeting.participants)
+            item["can_cancel"] = False
+        items.append(item)
     today = _local(_now()).date()
     return {
         "year": year,
@@ -194,5 +205,12 @@ def delete_booking(db: Session, user: dict[str, Any], booking_id: uuid.UUID) -> 
         raise HTTPException(status_code=403, detail="Снять бронь может автор или руководство")
     if row.end_at <= _now():
         raise HTTPException(status_code=400, detail="Прошедшую бронь снять нельзя")
+    from backend.services.meeting_service import meetings_by_booking
+
+    if meetings_by_booking(db, [row.id]):
+        raise HTTPException(
+            status_code=400,
+            detail="Эта бронь — собрание. Перенесите или отмените его в разделе «Собрания».",
+        )
     db.delete(row)
     db.commit()

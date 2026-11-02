@@ -141,6 +141,94 @@ def person_status(user_id: str) -> dict[str, Any]:
     }
 
 
+def identify_live(
+    *,
+    image_base64: str,
+    client: str = "wiretech-crm",
+    camera_id: str = "crm-warehouse",
+) -> dict[str, Any]:
+    """Кто на кадре среди зарегистрированных. Для журнала склада/цеха получатель заранее неизвестен."""
+    raw = _strip_data_url(image_base64)
+    if not raw:
+        raise HTTPException(status_code=400, detail="Пустой кадр")
+    result = _request(
+        "POST",
+        "/api/face/identify",
+        json_body={
+            "image_base64": raw,
+            "top_k": 3,
+            "camera_id": camera_id or "crm-warehouse",
+            "client": client,
+        },
+    )
+    best = result.get("best") if isinstance(result.get("best"), dict) else {}
+    person_id = str(
+        result.get("person_id") or result.get("matched_person_id") or best.get("person_id") or ""
+    )
+    external_id = str(result.get("external_id") or best.get("external_id") or "")
+    display_name = str(result.get("display_name") or best.get("display_name") or "").strip()
+    match = result.get("match")
+    if match is None and result.get("decision") is not None:
+        match = bool(result.get("decision"))
+    if match and not display_name and person_id:
+        display_name = _display_name_for_person(person_id)
+    return {
+        "match": bool(match),
+        "person_id": person_id,
+        "external_id": external_id,
+        "display_name": display_name,
+        "score": result.get("score") if result.get("score") is not None else best.get("score"),
+        "reason": result.get("reason"),
+        "liveness": result.get("liveness"),
+        "check_id": result.get("check_id") or "",
+    }
+
+
+def _display_name_for_person(person_id: str) -> str:
+    try:
+        data = _request("GET", "/api/face/persons")
+    except HTTPException:
+        return ""
+    persons = data if isinstance(data, list) else []
+    if isinstance(data, dict):
+        for key in ("persons", "items", "data"):
+            if isinstance(data.get(key), list):
+                persons = data[key]
+                break
+    for person in persons:
+        if not isinstance(person, dict):
+            continue
+        keys = {str(person.get("person_id") or ""), str(person.get("id") or "")}
+        if person_id in keys:
+            return str(person.get("display_name") or "").strip()
+    return ""
+
+
+def recognized_short_name(result: dict[str, Any]) -> str:
+    from backend.user_names import format_short_name
+
+    display = str(result.get("display_name") or "").strip()
+    short = format_short_name(display_name=display)
+    if short:
+        return short
+    return str(result.get("person_id") or "").strip()
+
+
+def user_id_from_identify(result: dict[str, Any]) -> str:
+    if not result.get("match"):
+        return ""
+    external = str(result.get("external_id") or "").strip()
+    person = str(result.get("person_id") or "")
+    raw = external
+    prefix = "crm-user-"
+    if not raw and person.startswith(prefix):
+        raw = person[len(prefix) :]
+    try:
+        return str(uuid.UUID(raw))
+    except (TypeError, ValueError):
+        return ""
+
+
 def verify_live(*, user_id: str, image_base64: str, client: str = "wiretech-crm") -> dict[str, Any]:
     raw = _strip_data_url(image_base64)
     if not raw:

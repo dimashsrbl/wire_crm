@@ -104,10 +104,29 @@ def create_dm(body: DmCreate, request: Request, db: Session = Depends(get_db)):
     return cs.channel_to_dict(ch, db, me)
 
 
+# Типы сущностей с боковым чатом на карточке формы (должно совпадать с ensure_entity_channel).
+ENTITY_CHAT_TYPES = frozenset({
+    "request",
+    "pr",
+    "ncr",
+    "project",
+    "dwg",
+    "rw",
+    "mr",
+    "dr",
+    "ts",
+    "ack",
+    "redline",
+    "ecp",
+    "devcon",
+    "ta",
+})
+
+
 @router.post("/entity/{entity_type}/{entity_id}")
 def open_entity_chat(entity_type: str, entity_id: uuid.UUID, request: Request, db: Session = Depends(get_db)):
     user = require_user(request)
-    if entity_type not in {"request", "pr", "ncr", "project", "dwg", "rw", "mr", "dr", "ts", "ack", "redline"}:
+    if entity_type not in ENTITY_CHAT_TYPES:
         raise HTTPException(status_code=404, detail="Неизвестный тип сущности")
     if not cs.user_can_access_entity_chat(db, entity_type, entity_id, user):
         raise HTTPException(status_code=403, detail="Нет доступа")
@@ -115,8 +134,8 @@ def open_entity_chat(entity_type: str, entity_id: uuid.UUID, request: Request, d
         ch = cs.ensure_entity_channel(db, entity_type, entity_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    if entity_type == "ts":
-        cs.ensure_member(db, ch.id, uuid.UUID(user["id"]))
+    # Кто открыл карточку с правом просмотра — всегда участник чата (иначе «нет доступа» после создания канала).
+    cs.ensure_member(db, ch.id, uuid.UUID(user["id"]))
     db.commit()
     return cs.channel_to_dict(ch, db, uuid.UUID(user["id"]))
 

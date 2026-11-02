@@ -23,12 +23,12 @@ from backend.models.orm import (
 from backend.services import pr_payment_service as pays
 from backend.services import pr_service as prs
 from backend.services.notification_service import notify
-from backend.upload_security import remove_file, save_validated_upload
+from backend.upload_security import DOCUMENT_UPLOAD_SUFFIXES, remove_file, save_validated_upload
 from backend.user_names import user_name_fields
 
 KP_DIR = ROOT_DIR / "data" / "pr_kp"
 KP_MAX_BYTES = 25 * 1024 * 1024
-KP_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".xlsx"}
+KP_SUFFIXES = set(DOCUMENT_UPLOAD_SUFFIXES)
 KP_MAX_FILES = 10
 KP_READY = {"approved", "skipped"}
 KP_SENDABLE = {"none", "rejected"}
@@ -287,7 +287,7 @@ def create_kp_offer(
         path, original_name, _mime, size = save_validated_upload(file, dest, max_bytes=KP_MAX_BYTES)
         if path.suffix.lower() not in KP_SUFFIXES:
             remove_file(path)
-            raise HTTPException(status_code=415, detail="Допустимы PDF, Office или изображение")
+            raise HTTPException(status_code=415, detail="Допустимы PDF, Word, Excel или изображение")
         rel = str(path.relative_to(ROOT_DIR)).replace("\\", "/")
         db.add(
             PrKpOfferAttachment(

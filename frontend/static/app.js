@@ -115,11 +115,32 @@ const DOCUMENT_CREATE_KINDS = [
     techOnly: true,
   },
   {
+    code: "ecp",
+    label: "ECP",
+    description: "Изменение КД: технолог → ОТК → склад → закуп → проектный менеджер → техдиректор",
+    route: "#ecp/new",
+    techOnly: true,
+  },
+  {
+    code: "devcon",
+    label: "DEV-CON",
+    description: "Допуск / отклонение: технолог заполняет бланк → техдиректор → PM → цех → технолог → конструктор → закуп → ОТК",
+    route: "#devcon/new",
+    techOnly: true,
+  },
+  {
     code: "rw",
     label: "Rework",
     description: "Переделка (RW): технолог → ОТК → PM → техдир → цех → мастер → ОТК",
     route: "#rw/new",
     techOnly: true,
+  },
+  {
+    code: "ta",
+    label: "Акт приёма-передачи",
+    description: "ТМЦ цех → склад: техник заполняет → нач. цеха + ОТК → склад",
+    route: "#ta/new",
+    technicianOnly: true,
   },
   {
     code: "other",
@@ -186,6 +207,41 @@ const FORM_BOARD_KINDS = [
     description: "Приказ + подписи сотрудников",
     route: "#ack",
     flag: "ack",
+  },
+  {
+    code: "ecp",
+    label: "ECP",
+    description: "Предложение технологического изменения конструкторской документации",
+    route: "#ecp",
+    flag: "ecp",
+  },
+  {
+    code: "devcon",
+    label: "DEV-CON",
+    description: "Допуски и отклонения от конструкторской документации",
+    route: "#devcon",
+    flag: "devcon",
+  },
+  {
+    code: "ta",
+    label: "Акт приёма-передачи",
+    description: "Передача ТМЦ на склад: техник → цех + ОТК → склад",
+    route: "#ta",
+    flag: "ta",
+  },
+  {
+    code: "ic",
+    label: "Входной контроль",
+    description: "Список передачи материалов: ОТК заполняет, начальник склада подписывает",
+    route: "#ic",
+    flag: "ic",
+  },
+  {
+    code: "pp",
+    label: "Паспорт изделия",
+    description: "Запись о контроле и выпуске продукции: заполняет и подписывает ОТК",
+    route: "#pp",
+    flag: "pp",
   },
 ];
 const PROJECT_STATUS_LABELS = {
@@ -355,8 +411,45 @@ function previewMimeFor(filename) {
   return PREVIEW_MIME_BY_EXT[ext] || "";
 }
 
-/** Показ файла: картинка — в модалке, остальное — в новой вкладке. */
+function fileExtension(filename) {
+  const name = String(filename || "").trim().toLowerCase();
+  const dot = name.lastIndexOf(".");
+  if (dot < 0 || dot === name.length - 1) return "";
+  return name.slice(dot + 1);
+}
+
+/** В браузере нормально открываются PDF и обычные картинки. Word, Excel и архивы скачиваются. */
+const BROWSER_PREVIEW_EXTS = new Set(["pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp"]);
+/** PDF / Word / Excel / картинки — оплата, КП, согласования, договоры. */
+const DOC_UPLOAD_ACCEPT = ".pdf,.doc,.docx,.docm,.xls,.xlsx,.xlsm,.ppt,.pptx,.png,.jpg,.jpeg,.webp,.gif,application/pdf,image/*,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const DOC_UPLOAD_ACCEPT_CHAT = ".png,.jpg,.jpeg,.webp,.gif,.pdf,.doc,.docx,.xls,.xlsx,.xlsm,.ppt,.pptx,.txt,.csv,.zip,image/*";
+
+function canOpenFileInBrowser(filename, mime) {
+  const type = String(mime || "").toLowerCase();
+  if (type === "application/pdf") return true;
+  if (type.startsWith("image/") && type !== "image/tiff" && type !== "image/tif") return true;
+  return BROWSER_PREVIEW_EXTS.has(fileExtension(filename));
+}
+
+function saveBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  secureObjectUrls.add(url);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename || "download";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => { URL.revokeObjectURL(url); secureObjectUrls.delete(url); }, 30000);
+}
+
+/** Показ файла: PDF — в новой вкладке, картинка — в модалке, остальное — скачивание. */
 async function showBlobPreview(blob, filename) {
+  if (!canOpenFileInBrowser(filename, blob?.type)) {
+    saveBlobDownload(blob, filename);
+    toast("Файл скачан. Его можно открыть на компьютере.", "success");
+    return;
+  }
   let data = blob;
   // Многие эндпоинты отдают octet-stream — иначе браузер скачает файл вместо просмотра.
   const wanted = previewMimeFor(filename);
@@ -445,7 +538,10 @@ function uploadWithProgress(path, formData, onProgress) {
     xhr.open("POST", path);
     xhr.withCredentials = true;
     for (const [key, value] of Object.entries(authHeaders())) xhr.setRequestHeader(key, value);
-    xhr.timeout = 30000;
+    let bytes = 0;
+    for (const value of formData.values()) if (value instanceof Blob) bytes += value.size;
+    // Запас на медленный канал: ~50 КБ/с.
+    xhr.timeout = 30000 + Math.ceil(bytes / 50000) * 1000;
     xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress?.(Math.round(e.loaded * 100 / e.total)); };
     xhr.onload = () => {
       let data = null; try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { data = xhr.responseText; }
@@ -485,10 +581,20 @@ function openHashInNewWindow(hash) {
   window.open(url, "_blank", "noopener");
 }
 
+function isMobileAppLayout() {
+  return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 920px)").matches;
+}
+
+function syncMobileAppClass() {
+  document.documentElement.classList.toggle("is-mobile-app", isMobileAppLayout());
+  document.body?.classList.toggle("is-mobile-app", isMobileAppLayout());
+}
+
 /** Нижние вкладки телефона: только подсветка active; роутинг тот же navigate/#hash. */
 function syncMobileTabBar() {
   const bar = document.getElementById("mobileTabBar");
   if (!bar) return;
+  syncMobileAppClass();
   // На десктопе атрибут hidden оставляем — CSS @media сам показывает бар <768px.
   const hash = (location.hash || "#inbox").split("?")[0];
   let key = "";
@@ -500,22 +606,34 @@ function syncMobileTabBar() {
     key = "notifications";
   } else if (hash === "#chat" || hash.startsWith("#chat/")) {
     key = "chat";
+  } else if (hash && hash !== "#") {
+    // Формы, регистры, админка — подсвечиваем «Ещё»
+    key = "more";
   }
   bar.querySelectorAll(".mobile-tab").forEach((btn) => {
     btn.classList.toggle("is-active", btn.getAttribute("data-mobile-tab") === key);
   });
 }
 
+function openMobileMoreMenu() {
+  if (!isMobileAppLayout()) {
+    setSidebarOpen(true);
+    return;
+  }
+  const open = !document.getElementById("sidebar")?.classList.contains("is-open");
+  setSidebarOpen(open);
+}
+
 /** Куда ведёт «Назад» с текущей страницы. null = кнопка скрыта (дашборд). */
 function pageBackTarget(hash) {
   const h = hash || location.hash || "#inbox";
   if (!h || h === "#" || h === "#inbox") return null;
-  if (h === "#pr/new" || h === "#ncr/new" || h === "#mr/new" || h === "#dr/new" || h === "#dwg/new" || h === "#redline/new" || h === "#rw/new") return { hash: "#new-request", label: "← Выбор типа" };
+  if (h === "#pr/new" || h === "#ncr/new" || h === "#mr/new" || h === "#dr/new" || h === "#dwg/new" || h === "#redline/new" || h === "#rw/new" || h === "#ecp/new" || h === "#devcon/new" || h === "#ta/new") return { hash: "#new-request", label: "← Выбор типа" };
   if (h.startsWith("#new-request/")) return { hash: "#new-request", label: "← Выбор типа" };
   if (h === "#new-request") return { hash: "#inbox", label: "← На дашборд" };
   if (h.startsWith("#request/")) return { hash: "#inbox", label: "← На дашборд" };
   if (h.startsWith("#pr/")) return { hash: "#inbox", label: "← На дашборд" };
-  if (h === "#ncr" || h === "#mr" || h === "#dr" || h === "#dwg" || h === "#redline" || h === "#rw" || h === "#wh" || h === "#ack") {
+  if (h === "#ncr" || h === "#mr" || h === "#dr" || h === "#dwg" || h === "#redline" || h === "#rw" || h === "#wh" || h === "#ack" || h === "#ecp" || h === "#devcon" || h === "#ta") {
     return { hash: "#forms", label: "← Формы" };
   }
   if (h.startsWith("#ncr/") && h !== "#ncr") return { hash: "#ncr", label: "← NCR" };
@@ -524,16 +642,35 @@ function pageBackTarget(hash) {
   if (h.startsWith("#dwg/") && h !== "#dwg") return { hash: "#dwg", label: "← Чертежи" };
   if (h.startsWith("#redline/") && h !== "#redline") return { hash: "#redline", label: "← Red Line" };
   if (h.startsWith("#rw/") && h !== "#rw") return { hash: "#rw", label: "← Rework" };
+  if (h.split("?")[0] === "#wh-journal") return { hash: "#wh", label: "← Склад" };
+  if (h === "#stock") return { hash: "#wh", label: "← Склад" };
+  if (h === "#catalog") return { hash: "#inbox", label: "← На дашборд" };
+  if (h === "#shop-issue") return { hash: "#inbox", label: "← На дашборд" };
   if (h.startsWith("#wh/") && h !== "#wh") return { hash: "#wh", label: "← Склад" };
   if (h === "#ts/new") return { hash: "#ts", label: "← Тех поддержка" };
   if (h.startsWith("#ts/") && h !== "#ts") return { hash: "#ts", label: "← Тех поддержка" };
+  if (h === "#ecp/new") return { hash: "#ecp", label: "← ECP" };
+  if (h.startsWith("#ecp/") && h !== "#ecp") return { hash: "#ecp", label: "← ECP" };
+  if (h === "#devcon/new") return { hash: "#devcon", label: "← DEV-CON" };
+  if (h.startsWith("#devcon/") && h !== "#devcon") return { hash: "#devcon", label: "← DEV-CON" };
+  if (h === "#ta/new") return { hash: "#ta", label: "← Акт" };
+  if (h.startsWith("#ta/") && h !== "#ta") return { hash: "#ta", label: "← Акт" };
   if (h === "#ack/new") return { hash: "#ack", label: "← Ознакомление" };
   if (h.startsWith("#ack/") && h !== "#ack") return { hash: "#ack", label: "← Ознакомление" };
+  if (h.startsWith("#otk-datasheets/") && h !== "#otk-datasheets") return { hash: "#otk-datasheets", label: "← Даташиты" };
+  if (h === "#otk-datasheets") return { hash: "#inbox", label: "← На дашборд" };
+  if (h === "#ic/new") return { hash: "#ic", label: "← Входной контроль" };
+  if (h.startsWith("#ic/") && h !== "#ic") return { hash: "#ic", label: "← Входной контроль" };
+  if (h === "#ic") return { hash: "#inbox", label: "← На дашборд" };
+  if (h === "#pp/new") return { hash: "#pp", label: "← Паспорт изделия" };
+  if (h.startsWith("#pp/") && h !== "#pp") return { hash: "#pp", label: "← Паспорт изделия" };
+  if (h === "#pp") return { hash: "#inbox", label: "← На дашборд" };
+  if (h === "#meetings/new" || h.startsWith("#meeting/")) return { hash: "#meetings", label: "← Собрания" };
   if (h.startsWith("#project/")) return { hash: "#projects", label: "← Проекты" };
   if (h.startsWith("#partner/")) return { hash: "#partners", label: "← Партнеры" };
   if (h.startsWith("#bom/")) return { hash: "#bom", label: "← Комплектация" };
   if (h.startsWith("#kpi/")) return { hash: "#kpi", label: "← KPI" };
-  if (h === "#pr-register" || h === "#registers/pr" || h === "#registers/rw") return { hash: "#registers", label: "← Регистры" };
+  if (h === "#pr-register" || h === "#registers/pr" || h === "#registers/rw" || h === "#registers/pp") return { hash: "#registers", label: "← Регистры" };
   if (h.startsWith("#registers/")) return { hash: "#registers", label: "← Регистры" };
   return { hash: "#inbox", label: "← На дашборд" };
 }
@@ -558,23 +695,56 @@ function goPageBack() {
 }
 function esc(s) { const d = document.createElement("div"); d.textContent = s || ""; return d.innerHTML; }
 
-function userAvatarHtml(user, size = "md", clickable = false, userId = null) {
+function userAvatarHtml(user, size = "md", clickable = false, userId = null, opts = {}) {
   const id = userId || user?.id || user?.author_id;
-  const name = user?.display_name || user?.author_name || "?";
+  const name = user?.display_name || user?.author_name || user?.short_name || "?";
   const url = user?.avatar_url || user?.author_avatar_url;
-  const cls = `user-avatar user-avatar-${size}${clickable ? " user-avatar-click" : ""}`;
-  const click = clickable && id ? ` onclick="event.stopPropagation();showUserProfile('${id}', event)"` : "";
+  const openPhoto = !!(opts && opts.openPhoto && url);
+  const cls = [
+    "user-avatar",
+    `user-avatar-${size}`,
+    clickable && !openPhoto ? "user-avatar-click" : "",
+    openPhoto ? "user-avatar-photo" : "",
+  ].filter(Boolean).join(" ");
+  let click = "";
+  if (openPhoto) {
+    click = ` onclick="event.stopPropagation();openUserAvatarPhoto('${esc(url)}', event)" title="Открыть фото"`;
+  } else if (clickable && id) {
+    click = ` onclick="event.stopPropagation();showUserProfile('${id}', event)"`;
+  }
   if (url) {
     return `<div class="${cls}"${click}><img data-secure-src="${esc(url)}" alt="${esc(name)}" /></div>`;
   }
   return `<div class="${cls}"${click}><span>${esc(String(name).charAt(0).toUpperCase())}</span></div>`;
 }
 
+async function openUserAvatarPhoto(avatarUrl, event) {
+  event?.stopPropagation?.();
+  event?.preventDefault?.();
+  if (!avatarUrl) {
+    toast("Фото ещё не загружено", "info");
+    return;
+  }
+  try {
+    const host = event?.currentTarget;
+    const img = host?.querySelector?.("img");
+    if (img?.src && String(img.src).startsWith("blob:")) {
+      openStageImage(img.src);
+      return;
+    }
+    const url = await authBlobUrl(avatarUrl, { cache: "no-store" });
+    secureObjectUrls.add(url);
+    openStageImage(url);
+  } catch {
+    toast("Не удалось открыть фото", "error");
+  }
+}
+
 function profileCardHtml(p) {
   const roleLine = p.job_title || ROLE_LABELS[p.role] || p.role;
   return `<div class="profile-card profile-card-compact">
     <div class="profile-card-head">
-      ${userAvatarHtml(p, "lg")}
+      ${userAvatarHtml(p, "lg", false, p.id, { openPhoto: true })}
       <div>
         <div class="profile-card-name">${esc(p.display_name)}</div>
         <div class="profile-card-title">${esc(roleLine)}</div>
@@ -672,7 +842,7 @@ function chatAttachmentsHtml(m) {
 }
 
 function chatMessageHtml(m) {
-  const time = new Date(m.created_at).toLocaleTimeString("ru", tzDateOpts({ hour: "2-digit", minute: "2-digit" }));
+  const time = formatDocDate(m.created_at);
   const subtitle = m.author_job_title || m.author_department || "";
   const body = String(m.body || "").trim();
   return `<div class="chat-msg" data-msg-id="${esc(m.id)}">
@@ -863,6 +1033,27 @@ function canCreateNcrClient() {
   return !!currentUser?.is_otk || ["admin", "management"].includes(currentUser?.role);
 }
 
+function canAccessTaNav() {
+  if (currentUser?.can_ta != null) return !!currentUser.can_ta;
+  return ["admin", "management"].includes(currentUser?.role);
+}
+
+function navItemVisible(i, role, canPayments, canForms, canBom) {
+  return (!i.roles || i.roles.includes(role))
+    && (!i.accountant || canPayments)
+    && (!i.payments || canPayments)
+    && (!i.forms || canForms)
+    && (!i.bom || canBom)
+    && (!i.deptWorkload || currentUser?.can_department_workload)
+    && (!i.warehouseIssue || isWarehouseStaffClient(currentUser) || ["admin", "management"].includes(role))
+    && (!i.otkDatasheets || !!currentUser?.can_otk_datasheets || ["admin", "management"].includes(role))
+    && (!i.incomingCheck || canAccessIcNav())
+    && (!i.productPassport || canAccessPpNav())
+    && (!i.catalog || !!currentUser?.can_catalog)
+    && (!i.stock || !!currentUser?.can_stock)
+    && (!i.shopIssue || !!currentUser?.can_shop);
+}
+
 function navItems() {
   const role = currentUser?.role;
   const canNcr = canAccessNcrNav();
@@ -872,35 +1063,108 @@ function navItems() {
   const canRw = canAccessRwNav();
   const canWh = canAccessWhNav();
   const canAck = canAccessAckNav();
-  const canForms = canNcr || canMr || canDr || canDwg || canRw || canWh || canAck;
-  const main = [
-    { hash: "#inbox", label: "Дашборд" },
-    { hash: "#new-request", label: "Новая заявка" },
-    { hash: "#forms", label: "Формы", forms: true },
-    { hash: "#kanban", label: "Kanban", roles: ["head", "management", "admin"] },
-    { hash: "#dept-workload", label: "Нагрузка отдела", deptWorkload: true },
-    { hash: "#calendar", label: "Календарь", roles: ["head", "management", "admin", "employee"] },
-    { hash: "#conference", label: "Конференц-зал" },
-    { hash: "#dashboard", label: "Статистика", roles: ["management", "admin"] },
-    { hash: "#archive", label: "Архив", roles: ["management", "admin"] },
-    { hash: "#kpi", label: "KPI", roles: ["management", "admin"] },
-    { hash: "#reports", label: "Отчёты", roles: ["management", "admin"] },
-    { hash: "#chat", label: "Сообщения" },
-    { hash: "#people", label: "Все пользователи" },
-    { hash: "#ts", label: "Тех поддержка" },
-    { hash: "#ack", label: "Ознакомление" },
-    { hash: "#dimash", label: "Виртуальный Димаш" },
-    { hash: "#notifications", label: "Уведомления" },
-    { hash: "#planner", label: "Мои задачи" },
-    { hash: "#projects", label: "Проекты" },
-    { hash: "#bom", label: "Комплектация", bom: true },
-    { hash: "#partners", label: "Партнеры" },
-    { hash: "#registers", label: "Регистры" },
-    { hash: "#payments", label: "Платежи", payments: true },
-    { hash: "#profile", label: "Мой профиль" },
-  ];
+  const canEcp = !!currentUser?.can_ecp;
+  const canDevcon = !!currentUser?.can_devcon;
+  const canTa = canAccessTaNav();
+  const canIc = canAccessIcNav();
+  const canPp = canAccessPpNav();
+  const canForms = canNcr || canMr || canDr || canDwg || canRw || canWh || canAck || canEcp || canDevcon || canTa || canIc || canPp;
+  const canPayments = !!currentUser?.is_office_manager
+    || ["management", "admin"].includes(role);
+  const canBom = !!currentUser?.can_bom || ["admin", "management"].includes(role)
+    || !!currentUser?.is_project_manager
+    || isBomProjectManagerClient(currentUser);
+
+  const filterItems = (items) => items.filter((i) => navItemVisible(i, role, canPayments, canForms, canBom));
+
+  // Группы меню: функции те же, визуально короче. top — всегда развёрнуто.
+  const groups = [
+    {
+      id: "top",
+      label: null,
+      collapsible: false,
+      defaultOpen: true,
+      items: filterItems([
+        { hash: "#inbox", label: "Дашборд" },
+        { hash: "#new-request", label: "Новая заявка" },
+        { hash: "#forms", label: "Формы", forms: true },
+        { hash: "#chat", label: "Сообщения" },
+        { hash: "#notifications", label: "Уведомления" },
+      ]),
+    },
+    {
+      id: "work",
+      label: "Работа",
+      collapsible: true,
+      defaultOpen: true,
+      items: filterItems([
+        { hash: "#planner", label: "Мои задачи" },
+        { hash: "#ack", label: "Ознакомление" },
+        { hash: "#otk-datasheets", label: "Даташиты", otkDatasheets: true },
+        { hash: "#ic", label: "Входной контроль", incomingCheck: true },
+        { hash: "#pp", label: "Паспорт изделия", productPassport: true },
+        { hash: "#catalog", label: "Товары", catalog: true },
+        { hash: "#stock", label: "Остатки", stock: true },
+        { hash: "#wh-journal", label: "Выдача", warehouseIssue: true },
+        { hash: "#shop-issue", label: "Выдача цеха", shopIssue: true },
+        { hash: "#registers", label: "Регистры" },
+        { hash: "#payments", label: "Платежи", payments: true },
+        { hash: "#bom", label: "Комплектация", bom: true },
+        { hash: "#partners", label: "Партнеры" },
+        { hash: "#projects", label: "Проекты" },
+      ]),
+    },
+    {
+      id: "planning",
+      label: "Планирование",
+      collapsible: true,
+      defaultOpen: false,
+      items: filterItems([
+        { hash: "#calendar", label: "Календарь", roles: ["head", "management", "admin", "employee"] },
+        { hash: "#meetings", label: "Собрания" },
+        { hash: "#conference", label: "Конференц-зал" },
+      ]),
+    },
+    {
+      id: "analytics",
+      label: "Аналитика",
+      collapsible: true,
+      defaultOpen: false,
+      items: filterItems([
+        { hash: "#kanban", label: "Kanban", roles: ["head", "management", "admin"] },
+        { hash: "#dept-workload", label: "Нагрузка отдела", deptWorkload: true },
+        { hash: "#dashboard", label: "Статистика", roles: ["management", "admin"] },
+        { hash: "#kpi", label: "KPI", roles: ["management", "admin"] },
+        { hash: "#reports", label: "Отчёты", roles: ["management", "admin"] },
+        { hash: "#archive", label: "Архив", roles: ["management", "admin"] },
+      ]),
+    },
+    {
+      id: "people",
+      label: "Люди",
+      collapsible: true,
+      defaultOpen: false,
+      items: filterItems([
+        { hash: "#statuses", label: "Статусы" },
+        { hash: "#people", label: "Все пользователи" },
+        { hash: "#ts", label: "Тех поддержка" },
+      ]),
+    },
+    {
+      id: "more",
+      label: "Ещё",
+      collapsible: true,
+      defaultOpen: false,
+      items: filterItems([
+        { hash: "#dimash", label: "Виртуальный Димаш" },
+        { hash: "#profile", label: "Мой профиль" },
+      ]),
+    },
+  ].filter((g) => g.items.length > 0);
+
   const admin = role === "admin" ? [
-    { hash: "#admin-users", label: "Пользователи", section: "Администрирование" },
+    { hash: "#otk-datasheets", label: "Даташиты ОТК" },
+    { hash: "#admin-users", label: "Пользователи" },
     { hash: "#admin-departments", label: "Отделы" },
     { hash: "#admin-positions", label: "Должности" },
     { hash: "#admin-types", label: "Типы заявок" },
@@ -911,22 +1175,8 @@ function navItems() {
     { hash: "#admin-deletions", label: "Удаления" },
     { hash: "#admin-edits", label: "Редактирование" },
   ] : [];
-  const canPayments = !!currentUser?.is_office_manager
-    || ["management", "admin"].includes(role);
-  const canBom = !!currentUser?.can_bom || ["admin", "management"].includes(role)
-    || !!currentUser?.is_project_manager
-    || isBomProjectManagerClient(currentUser);
-  return {
-    main: main.filter(i =>
-      (!i.roles || i.roles.includes(role))
-      && (!i.accountant || canPayments)
-      && (!i.payments || canPayments)
-      && (!i.forms || canForms)
-      && (!i.bom || canBom)
-      && (!i.deptWorkload || currentUser?.can_department_workload)
-    ),
-    admin,
-  };
+
+  return { groups, admin };
 }
 
 function isTechUserClient(user) {
@@ -955,6 +1205,27 @@ function canAccessRwNav() {
 
 function canAccessAckNav() {
   return !!currentUser?.id;
+}
+
+function canAccessIcNav() {
+  if (currentUser?.can_ic != null) return !!currentUser.can_ic;
+  return !!currentUser?.is_otk || isWarehouseStaffClient(currentUser) || ["admin", "management"].includes(currentUser?.role);
+}
+
+function canAccessPpNav() {
+  if (currentUser?.can_pp != null) return !!currentUser.can_pp;
+  return !!currentUser?.is_otk || ["admin", "management"].includes(currentUser?.role);
+}
+
+function isWarehouseStaffClient(user) {
+  const blob = [
+    user?.job_title || "",
+    user?.position?.title || "",
+    user?.position_title || "",
+    user?.department?.name || "",
+    user?.department?.code || "",
+  ].join(" ").toLowerCase();
+  return blob.includes("склад") || blob.includes("warehouse");
 }
 
 function canAccessWhNav() {
@@ -1073,33 +1344,94 @@ function canAccessBom() {
     || isBomProjectManagerClient(currentUser);
 }
 
+function navGroupOpenState(groupId, defaultOpen) {
+  try {
+    const raw = localStorage.getItem("navGroupOpen");
+    if (!raw) return !!defaultOpen;
+    const map = JSON.parse(raw) || {};
+    if (Object.prototype.hasOwnProperty.call(map, groupId)) return !!map[groupId];
+  } catch { /* ignore */ }
+  return !!defaultOpen;
+}
+
+function saveNavGroupOpen(groupId, open) {
+  try {
+    const map = JSON.parse(localStorage.getItem("navGroupOpen") || "{}") || {};
+    map[groupId] = !!open;
+    localStorage.setItem("navGroupOpen", JSON.stringify(map));
+  } catch { /* ignore */ }
+}
+
 function renderNav() {
   const nav = document.getElementById("mainNav");
-  const { main, admin } = navItems();
+  if (!nav) return;
+  const { groups, admin } = navItems();
   const cur = location.hash.split("/")[0] || "#inbox";
-  const formBoards = new Set(["#ncr", "#mr", "#dr", "#dwg", "#redline", "#rw", "#wh", "#ack"]);
+  const formBoards = new Set(["#ncr", "#mr", "#dr", "#dwg", "#redline", "#rw", "#wh", "#ack", "#ecp", "#devcon", "#ta", "#ic", "#pp"]);
   const activeFor = (hash) => {
     if (hash === "#forms") return cur === "#forms" || formBoards.has(cur);
+    if (hash === "#wh-journal") return location.hash.split("?")[0] === "#wh-journal";
+    if (hash === "#otk-datasheets") return cur === "#otk-datasheets";
+    if (hash === "#ic") return cur === "#ic";
+    if (hash === "#pp") return cur === "#pp";
     return cur === hash;
   };
-  let html = main.map(i => {
+  const linkHtml = (i) => {
     const notifDot = i.hash === "#notifications" ? `<span class="nav-notif-count hidden"></span>` : "";
     return `<a href="${i.hash}" class="nav-link${activeFor(i.hash) ? " active" : ""}" data-nav-hash="${i.hash}">${i.label}${notifDot}</a>`;
-  }).join("");
-  if (admin.length) {
-    html += `<div class="nav-section">${admin[0].section || "Админ"}</div>`;
-    html += admin.map(i =>
-      `<a href="${i.hash}" class="nav-link${cur === i.hash ? " active" : ""}" data-nav-hash="${i.hash}">${i.label}</a>`
-    ).join("");
+  };
+
+  let html = "";
+  for (const g of groups) {
+    const hasActive = g.items.some((i) => activeFor(i.hash));
+    const open = !g.collapsible || hasActive || navGroupOpenState(g.id, g.defaultOpen);
+    if (!g.collapsible) {
+      html += `<div class="nav-group nav-group-top">${g.items.map(linkHtml).join("")}</div>`;
+      continue;
+    }
+    html += `<div class="nav-group${open ? " is-open" : ""}" data-nav-group="${esc(g.id)}">
+      <button type="button" class="nav-group-toggle" aria-expanded="${open ? "true" : "false"}">
+        <span>${esc(g.label)}</span>
+        <span class="nav-group-chevron" aria-hidden="true">▾</span>
+      </button>
+      <div class="nav-group-body">${g.items.map(linkHtml).join("")}</div>
+    </div>`;
   }
+
+  if (admin.length) {
+    const adminActive = admin.some((i) => cur === i.hash);
+    const open = adminActive || navGroupOpenState("admin", false);
+    html += `<div class="nav-group${open ? " is-open" : ""}" data-nav-group="admin">
+      <button type="button" class="nav-group-toggle" aria-expanded="${open ? "true" : "false"}">
+        <span>Администрирование</span>
+        <span class="nav-group-chevron" aria-hidden="true">▾</span>
+      </button>
+      <div class="nav-group-body">${admin.map(linkHtml).join("")}</div>
+    </div>`;
+  }
+
   nav.innerHTML = html;
+
   nav.querySelectorAll("a[data-nav-hash]").forEach((link) => {
     link.addEventListener("click", (event) => {
       event.preventDefault();
       navigate(link.getAttribute("data-nav-hash") || "#inbox");
       document.getElementById("sidebar")?.classList.remove("open");
+      document.getElementById("sidebar")?.classList.remove("is-open");
       document.getElementById("sidebarBackdrop")?.classList.add("hidden");
       document.getElementById("menuBtn")?.setAttribute("aria-expanded", "false");
+    });
+  });
+
+  nav.querySelectorAll(".nav-group-toggle").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const group = btn.closest(".nav-group");
+      if (!group) return;
+      const next = !group.classList.contains("is-open");
+      group.classList.toggle("is-open", next);
+      btn.setAttribute("aria-expanded", String(next));
+      const id = group.getAttribute("data-nav-group");
+      if (id) saveNavGroupOpen(id, next);
     });
   });
 }
@@ -1153,7 +1485,7 @@ function inboxItemForAi(x) {
 
 function inboxBoardCountsForAi(items) {
   const pr = { approval: 0, payment: 0, logistics: 0, closed: 0, rejected: 0 };
-  const ncr = { ncr_assign: 0, ncr_tech: 0, ncr_close: 0, ncr_closed: 0 };
+  const ncr = { ncr_tech: 0, ncr_close: 0, ncr_closed: 0 };
   const mr = { mr_draft: 0, mr_approval: 0, mr_om_print: 0, mr_closed: 0 };
   const dr = { dr_approval: 0, dr_work: 0, dr_closed: 0 };
   const dwg = { dwg_draft: 0, dwg_lead: 0, dwg_tech: 0, dwg_config: 0, dwg_closed: 0 };
@@ -1207,11 +1539,9 @@ function assignmentLabel(r) {
 function itemStageGroup(item) {
   const s = item.status;
   if (item.kind === "ncr") {
-    if (s === "tech_assign") return "ncr_assign";
-    if (s === "tech_work") return "ncr_tech";
     if (s === "otk_close") return "ncr_close";
-    if (s === "closed") return "ncr_closed";
-    return "ncr_assign";
+    if (s === "closed" || s === "external") return "ncr_closed";
+    return "ncr_tech";
   }
   if (item.kind === "mr") {
     if (s === "draft") return "mr_draft";
@@ -1261,6 +1591,29 @@ function itemStageGroup(item) {
     if (s === "closed") return "ack_closed";
     if (s === "circulating") return "ack_circulating";
     return "ack_draft";
+  }
+  if (item.kind === "ecp") {
+    if (s === "approved") return "ecp_approved";
+    if (s === "rejected") return "ecp_rejected";
+    if (s === "draft") return "ecp_draft";
+    return "ecp_route";
+  }
+  if (item.kind === "devcon") {
+    if (s === "approved") return "devcon_approved";
+    if (s === "rejected") return "devcon_rejected";
+    if (s === "draft") return "devcon_draft";
+    return "devcon_route";
+  }
+  if (item.kind === "ta") {
+    if (s === "closed") return "ta_closed";
+    if (s === "draft") return "ta_draft";
+    if (s === "await_warehouse") return "ta_warehouse";
+    return "ta_parallel";
+  }
+  if (item.kind === "ic") {
+    if (s === "closed") return "ic_closed";
+    if (s === "await_warehouse") return "ic_warehouse";
+    return "ic_draft";
   }
   if (item.kind === "pr") {
     if (s === "rejected" || item.phase === "rejected") return "rejected";
@@ -1315,6 +1668,10 @@ function itemMatchesType(item, typeKey) {
   if (typeKey === "rw") return item.kind === "rw";
   if (typeKey === "wh") return item.kind === "wh";
   if (typeKey === "ack") return item.kind === "ack";
+  if (typeKey === "ecp") return item.kind === "ecp";
+  if (typeKey === "devcon") return item.kind === "devcon";
+  if (typeKey === "ta") return item.kind === "ta";
+  if (typeKey === "ic") return item.kind === "ic";
   if (typeKey.startsWith("type:")) return item.kind === "request" && item.type_code === typeKey.slice(5);
   // «Другое» как группа обычных заявок (не PR)
   if (typeKey === "other") return item.kind === "request";
@@ -1330,6 +1687,71 @@ function isMyInitiatedPr(item) {
 
 function inboxMinePrOn() {
   return sessionStorage.getItem("inboxMinePr") === "1";
+}
+
+function canFilterPrByPerson() {
+  return ["admin", "management"].includes(currentUser?.role);
+}
+
+function inboxPrPersonFilter() {
+  return {
+    initiator: sessionStorage.getItem("inboxPrInitiator") || "",
+    buyer: sessionStorage.getItem("inboxPrBuyer") || "",
+  };
+}
+
+function setInboxPrPerson(kind, value) {
+  const picked = value || "";
+  if (kind === "buyer") {
+    sessionStorage.setItem("inboxPrBuyer", picked);
+    if (picked) sessionStorage.setItem("inboxPrInitiator", "");
+  } else {
+    sessionStorage.setItem("inboxPrInitiator", picked);
+    if (picked) sessionStorage.setItem("inboxPrBuyer", "");
+  }
+  renderInbox();
+}
+
+function prMatchesPerson(item, person) {
+  if (!item || item.kind !== "pr") return false;
+  if (person?.initiator) return String(item.creator_id || "") === String(person.initiator);
+  if (person?.buyer) return String(item.buyer_id || "") === String(person.buyer);
+  return true;
+}
+
+function fillInboxPrPersonSelects(items) {
+  if (!canFilterPrByPerson()) return;
+  const person = inboxPrPersonFilter();
+  const prs = (items || []).filter((x) => x.kind === "pr");
+  const initiators = new Map();
+  const buyers = new Map();
+  for (const pr of prs) {
+    if (pr.creator_id && pr.initiator_name) initiators.set(String(pr.creator_id), pr.initiator_name);
+    if (pr.buyer_id && pr.buyer_name) buyers.set(String(pr.buyer_id), pr.buyer_name);
+  }
+  const options = (map, selected) => [...map.entries()]
+    .sort((a, b) => String(a[1]).localeCompare(String(b[1]), "ru"))
+    .map(([id, name]) => `<option value="${esc(id)}"${id === selected ? " selected" : ""}>${esc(name)}</option>`)
+    .join("");
+  const initEl = document.getElementById("inboxPrInitiator");
+  const buyEl = document.getElementById("inboxPrBuyer");
+  if (initEl) {
+    initEl.innerHTML = `<option value="">Все инициаторы</option>${options(initiators, person.initiator)}`;
+  }
+  if (buyEl) {
+    buyEl.innerHTML = `<option value="">Все закупщики</option>${options(buyers, person.buyer)}`;
+  }
+}
+
+function inboxPrPersonLabel(items, person) {
+  const prs = (items || []).filter((x) => x.kind === "pr");
+  if (person?.initiator) {
+    return prs.find((p) => String(p.creator_id) === String(person.initiator))?.initiator_name || "инициатор";
+  }
+  if (person?.buyer) {
+    return prs.find((p) => String(p.buyer_id) === String(person.buyer))?.buyer_name || "закупщик";
+  }
+  return "";
 }
 
 function toggleInboxMinePr() {
@@ -1354,7 +1776,7 @@ function requestStageLabel(item) {
 function inboxCardSearchBlob(r) {
   return [
     r.number, r.display_number, r.title, r.product_name, r.product_number,
-    r.initiator_name, r.assignee_name, r.type_name,
+    r.initiator_name, r.buyer_name, r.assignee_name, r.type_name,
     r.my_pending_step, r.current_stage, r.phase_label, r.status_label,
     r.holder_label, r.current_holder?.label, r.current_holder?.name, r.current_holder?.role,
     r.active_holders_label, ...(Array.isArray(r.active_holders) ? r.active_holders : []),
@@ -1390,34 +1812,77 @@ function inboxAnyCard(r) {
   if (r.kind === "rw") return rwInboxCard(r);
   if (r.kind === "wh") return whInboxCard(r);
   if (r.kind === "ack") return ackInboxCard(r);
+  if (r.kind === "ecp") return ecpInboxCard(r);
+  if (r.kind === "devcon") return devconInboxCard(r);
+  if (r.kind === "ta") return taInboxCard(r);
+  if (r.kind === "ic") return icInboxCard(r);
   return requestCard(r);
 }
 
-/** Мобильный дашборд: сверху «мне согласовать», без горизонтального канбана. На ≥768px скрыт CSS. */
+function inboxMobileKindKey(r) {
+  if (!r || !r.kind || r.kind === "request") return "req";
+  return r.kind;
+}
+
+function inboxMobileKindLabel(key) {
+  return INBOX_SECTION_LABELS[key] || key || "Документы";
+}
+
+/** Мобильный дашборд: лента «на вас» + группы по типу, без канбана. */
 function inboxMobileBoardHtml(items) {
   const all = sortInboxColItems(items || []);
   const pending = all.filter((x) => x.my_pending);
   const rest = all.filter((x) => !x.my_pending);
-  const restCap = 80;
+  const restCap = 100;
   const restShown = rest.slice(0, restCap);
-  return `<div class="inbox-mobile-board" aria-label="Мобильный дашборд">
-    <section class="inbox-mobile-section inbox-mobile-section--pending">
-      <h3 class="inbox-mobile-heading">Мне согласовать · ${pending.length}</h3>
-      <div class="inbox-mobile-list" data-mobile-list="pending">
+
+  const groups = [];
+  const byKind = new Map();
+  for (const r of restShown) {
+    const k = inboxMobileKindKey(r);
+    if (!byKind.has(k)) byKind.set(k, []);
+    byKind.get(k).push(r);
+  }
+  const order = (loadInboxBoardPrefs().sectionOrder || Object.keys(INBOX_SECTION_LABELS));
+  for (const k of order) {
+    const list = byKind.get(k);
+    if (list?.length) groups.push([k, list]);
+  }
+  for (const [k, list] of byKind) {
+    if (!order.includes(k) && list.length) groups.push([k, list]);
+  }
+
+  const groupHtml = groups.length
+    ? groups.map(([k, list]) => `
+      <details class="inbox-m-group" open>
+        <summary class="inbox-m-group-head">
+          <span class="inbox-m-group-title">${esc(inboxMobileKindLabel(k))}</span>
+          <span class="inbox-m-group-count">${list.length}</span>
+        </summary>
+        <div class="inbox-m-list" data-mobile-list="rest">${list.map(inboxAnyCard).join("")}</div>
+      </details>`).join("")
+    : `<p class="muted inbox-m-empty">Нет других документов по фильтру</p>`;
+
+  return `<div class="inbox-m-board" aria-label="Мобильный дашборд">
+    <section class="inbox-m-section inbox-m-section--pending">
+      <div class="inbox-m-section-head">
+        <h3 class="inbox-m-heading">На вас</h3>
+        <span class="inbox-m-count${pending.length ? " is-hot" : ""}">${pending.length}</span>
+      </div>
+      <div class="inbox-m-list" data-mobile-list="pending">
         ${pending.length
           ? pending.map(inboxAnyCard).join("")
-          : `<p class="muted inbox-mobile-empty">Сейчас ничего не ждёт вашего решения</p>`}
+          : `<p class="muted inbox-m-empty">Сейчас ничего не ждёт вашего решения</p>`}
       </div>
     </section>
-    <section class="inbox-mobile-section inbox-mobile-section--rest">
-      <h3 class="inbox-mobile-heading">Остальные · ${rest.length}</h3>
-      <div class="inbox-mobile-list" data-mobile-list="rest">
-        ${restShown.length
-          ? restShown.map(inboxAnyCard).join("")
-          : `<p class="muted inbox-mobile-empty">Нет других документов по фильтру</p>`}
+    <section class="inbox-m-section inbox-m-section--rest">
+      <div class="inbox-m-section-head">
+        <h3 class="inbox-m-heading">Остальное</h3>
+        <span class="inbox-m-count">${rest.length}</span>
       </div>
+      ${groupHtml}
       ${rest.length > restCap
-        ? `<p class="muted inbox-mobile-more">Показаны первые ${restCap}. Уточните тип или поиск.</p>`
+        ? `<p class="muted inbox-m-more">Показаны первые ${restCap}. Уточните тип или поиск.</p>`
         : ""}
     </section>
   </div>`;
@@ -1487,8 +1952,7 @@ const PR_KANBAN_COLS = [
   ["rejected", "Отклонённые"],
 ];
 const NCR_KANBAN_COLS = [
-  ["ncr_assign", "Открытие / назначение"],
-  ["ncr_tech", "У технологов"],
+  ["ncr_tech", "Открытые"],
   ["ncr_close", "Согласование / закрытие"],
   ["ncr_closed", "Закрытые"],
 ];
@@ -1531,6 +1995,29 @@ const TS_KANBAN_COLS = [
   ["ts_work", "В работе"],
   ["ts_closed", "Завершённые"],
 ];
+const ECP_KANBAN_COLS = [
+  ["ecp_draft", "Черновики"],
+  ["ecp_route", "На маршруте"],
+  ["ecp_approved", "Утверждённые"],
+  ["ecp_rejected", "Не приняты"],
+];
+const DEVCON_KANBAN_COLS = [
+  ["devcon_draft", "Черновики"],
+  ["devcon_route", "На согласовании"],
+  ["devcon_approved", "Утверждённые"],
+  ["devcon_rejected", "Отклонённые"],
+];
+const TA_KANBAN_COLS = [
+  ["ta_draft", "Черновики"],
+  ["ta_parallel", "Цех + ОТК"],
+  ["ta_warehouse", "Склад"],
+  ["ta_closed", "Закрытые"],
+];
+const IC_KANBAN_COLS = [
+  ["ic_draft", "Черновики"],
+  ["ic_warehouse", "У склада"],
+  ["ic_closed", "Подписанные"],
+];
 const ACK_KANBAN_COLS = [
   ["ack_draft", "Черновики"],
   ["ack_circulating", "На ознакомлении"],
@@ -1548,9 +2035,9 @@ const REQUEST_KANBAN_COLS = [
 ];
 
 /** Колонки, которые по умолчанию свёрнуты (остальные открыты; все можно свернуть кликом). */
-const INBOX_COLLAPSE_COLS = new Set(["closed", "ncr_closed", "mr_closed", "dr_closed", "dwg_closed", "rl_closed", "rw_closed", "wh_issued", "done", "rejected", "ack_closed"]);
+const INBOX_COLLAPSE_COLS = new Set(["closed", "ncr_closed", "mr_closed", "dr_closed", "dwg_closed", "rl_closed", "rw_closed", "wh_issued", "done", "rejected", "ack_closed", "ecp_approved", "ecp_rejected", "devcon_approved", "devcon_rejected", "ta_closed", "ic_closed"]);
 
-const INBOX_SECTION_LABELS = { pr: "PR", ncr: "NCR", mr: "ПЗ", dr: "ЗР КТД", dwg: "Чертежи", redline: "Red Line", rw: "Rework", wh: "Склад", ack: "Ознакомление", req: "Заявки" };
+const INBOX_SECTION_LABELS = { pr: "PR", ncr: "NCR", mr: "ПЗ", dr: "ЗР КТД", dwg: "Чертежи", redline: "Red Line", rw: "Rework", wh: "Склад", ack: "Ознакомление", ecp: "ECP", devcon: "DEV-CON", ta: "Акт", ic: "Входной контроль", req: "Заявки" };
 const INBOX_BOARD_DEFAULTS = {
   textScale: "md",
   cardSize: "md",
@@ -1564,8 +2051,12 @@ const INBOX_BOARD_DEFAULTS = {
   rwCols: RW_KANBAN_COLS.map(([k]) => k),
   whCols: WH_KANBAN_COLS.map(([k]) => k),
   ackCols: ACK_KANBAN_COLS.map(([k]) => k),
+  ecpCols: ECP_KANBAN_COLS.map(([k]) => k),
+  devconCols: DEVCON_KANBAN_COLS.map(([k]) => k),
+  taCols: TA_KANBAN_COLS.map(([k]) => k),
+  icCols: IC_KANBAN_COLS.map(([k]) => k),
   reqCols: REQUEST_KANBAN_COLS.map(([k]) => k),
-  sectionOrder: ["pr", "ncr", "mr", "dr", "dwg", "redline", "rw", "wh", "ack", "req"],
+  sectionOrder: ["pr", "ncr", "mr", "dr", "dwg", "redline", "rw", "wh", "ack", "ecp", "devcon", "ta", "ic", "req"],
 };
 
 function inboxBoardPrefsKey() {
@@ -1590,7 +2081,7 @@ function normalizeInboxBoardPrefs(raw) {
   const cardSize = ["sm", "md", "lg"].includes(src.cardSize) ? src.cardSize : "md";
   const colWidth = ["sm", "md", "lg"].includes(src.colWidth) ? src.colWidth : "md";
   const sectionOrder = mergeOrder(
-    [["pr"], ["ncr"], ["mr"], ["dr"], ["dwg"], ["redline"], ["rw"], ["wh"], ["ack"], ["req"]],
+    [["pr"], ["ncr"], ["mr"], ["dr"], ["dwg"], ["redline"], ["rw"], ["wh"], ["ack"], ["ecp"], ["devcon"], ["ta"], ["ic"], ["req"]],
     src.sectionOrder
   );
   return {
@@ -1606,6 +2097,10 @@ function normalizeInboxBoardPrefs(raw) {
     rwCols: mergeOrder(RW_KANBAN_COLS, src.rwCols),
     whCols: mergeOrder(WH_KANBAN_COLS, src.whCols),
     ackCols: mergeOrder(ACK_KANBAN_COLS, src.ackCols),
+    ecpCols: mergeOrder(ECP_KANBAN_COLS, src.ecpCols),
+    devconCols: mergeOrder(DEVCON_KANBAN_COLS, src.devconCols),
+    taCols: mergeOrder(TA_KANBAN_COLS, src.taCols),
+    icCols: mergeOrder(IC_KANBAN_COLS, src.icCols),
     reqCols: mergeOrder(REQUEST_KANBAN_COLS, src.reqCols),
     sectionOrder,
   };
@@ -1808,12 +2303,14 @@ function ncrStatusBadge(status) {
     tech_work: "pill-accent",
     otk_close: "pill-warn",
     closed: "pill-ok",
+    external: "pill-warn",
   };
   const labels = {
-    tech_assign: "Назначение",
-    tech_work: "Технологи",
+    tech_assign: "Открыт",
+    tech_work: "Открыт",
     otk_close: "Закрытие ОТК",
     closed: "Закрыт",
+    external: "Внешний",
   };
   return `<span class="pill ${map[status] || "pill-muted"}">${esc(labels[status] || status)}</span>`;
 }
@@ -1821,16 +2318,18 @@ function ncrStatusBadge(status) {
 function ncrInboxCard(r) {
   const stage = itemStageGroup(r);
   const detail = inboxUsefulDetail(r.my_pending_step || r.current_stage || "", stage);
-  const search = esc(inboxCardSearchBlob(r));
-  return `<article class="req-card req-card-ncr req-card-compact req-card--${esc(stage)}${riskCardClass(r)}" role="link" tabindex="0" data-search="${search}" data-pending="${r.my_pending ? "1" : "0"}" data-stage="${esc(stage)}" onclick="navigate('#ncr/${r.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();navigate('#ncr/${r.id}')}">
+  const search = esc(ncrSearchBlob(r));
+  const metaBits = [r.initiator_name || "—", r.project_name, r.part_number, detail].filter(Boolean);
+  return `<article class="req-card req-card-ncr req-card-compact req-card--${esc(stage)}${riskCardClass(r)}" role="link" tabindex="0" data-search="${search}" data-pending="${r.my_pending ? "1" : "0"}" data-stage="${esc(stage)}" data-status="${esc(r.status || "")}" onclick="navigate('#ncr/${r.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();navigate('#ncr/${r.id}')}">
     <div class="req-card-top">
       <span class="req-number">${esc(r.number)}</span>
       <div class="req-card-badges">
         ${r.my_pending ? `<span class="pill pill-warn">ждёт вас</span>` : ""}
+        ${ncrStatusBadge(r.status)}
       </div>
     </div>
-    <div class="req-title">${esc(r.product_name || r.title || "NCR")}</div>
-    <div class="req-meta">${esc([r.initiator_name || "—", detail].filter(Boolean).join(" · "))}</div>
+    <div class="req-title">${esc(r.product_name || r.title || "NCR")}${r.ncr_kind === "external" ? ` <span class="pill pill-warn">внешний</span>` : ""}</div>
+    <div class="req-meta">${esc(metaBits.join(" · "))}</div>
     ${riskHintHtml(r)}
   </article>`;
 }
@@ -1876,7 +2375,9 @@ function dwgInboxCard(r) {
     <div class="req-card-top">
       <span class="req-number">${esc(r.number)}</span>
       <div class="req-card-badges">
-        ${r.my_pending ? `<span class="pill pill-warn">ждёт вас</span>` : ""}
+        ${r.edit_route_held
+          ? `<span class="pill pill-warn">правка на рассмотрении</span>`
+          : (r.my_pending ? `<span class="pill pill-warn">ждёт вас</span>` : "")}
       </div>
     </div>
     <div class="req-title">${esc(r.title || "Чертёж")}</div>
@@ -1940,6 +2441,80 @@ function whInboxCard(r) {
     </div>
     <div class="req-title">${esc(r.title || "Запрос на склад")}</div>
     <div class="req-meta">${esc([r.initiator_name || "—", detail].filter(Boolean).join(" · "))}</div>
+  </article>`;
+}
+
+function ecpInboxCard(r) {
+  const stage = itemStageGroup(r);
+  const detail = inboxUsefulDetail(r.my_pending_step || r.current_stage || r.status_label || "", stage);
+  const search = esc(inboxCardSearchBlob(r));
+  return `<article class="req-card req-card-ecp req-card-compact req-card--${esc(stage)}" role="link" tabindex="0" data-search="${search}" data-pending="${r.my_pending ? "1" : "0"}" data-stage="${esc(stage)}" onclick="navigate('#ecp/${r.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();navigate('#ecp/${r.id}')}">
+    <div class="req-card-top">
+      <span class="req-number">${esc(r.number)}</span>
+      <div class="req-card-badges">
+        ${r.my_pending ? `<span class="pill pill-warn">ждёт вас</span>` : ""}
+      </div>
+    </div>
+    <div class="req-title">${esc(r.title || "ECP")}</div>
+    <div class="req-meta">${esc([r.initiator_name || "—", detail].filter(Boolean).join(" · "))}</div>
+  </article>`;
+}
+
+function devconInboxCard(r) {
+  const stage = itemStageGroup(r);
+  const detail = inboxUsefulDetail(r.my_pending_step || r.current_stage || r.status_label || "", stage);
+  const search = esc(inboxCardSearchBlob(r));
+  return `<article class="req-card req-card-devcon req-card-compact req-card--${esc(stage)}" role="link" tabindex="0" data-search="${search}" data-pending="${r.my_pending ? "1" : "0"}" data-stage="${esc(stage)}" onclick="navigate('#devcon/${r.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();navigate('#devcon/${r.id}')}">
+    <div class="req-card-top">
+      <span class="req-number">${esc(r.number)}</span>
+      <div class="req-card-badges">
+        ${r.my_pending ? `<span class="pill pill-warn">ждёт вас</span>` : ""}
+      </div>
+    </div>
+    <div class="req-title">${esc(r.title || "DEV-CON")}</div>
+    <div class="req-meta">${esc([r.initiator_name || "—", detail].filter(Boolean).join(" · "))}</div>
+  </article>`;
+}
+
+function taSearchBlob(r) {
+  const lines = Array.isArray(r.lines) ? r.lines : [];
+  const lineBits = lines.flatMap((ln) => [
+    ln.description, ln.part_number, ln.comments, ln.qty, ln.project, ln.serial_number,
+  ]);
+  const apprBits = (Array.isArray(r.approvals) ? r.approvals : []).flatMap((a) => [
+    a.role_label, a.status, a.user?.short_name, a.user?.display_name, a.user?.login, a.comment,
+  ]);
+  return [
+    r.number, r.title, r.status, r.status_label, r.my_pending_step,
+    r.form_date, r.total_qty,
+    r.initiator_name, r.creator?.short_name, r.creator?.display_name, r.creator?.login,
+    r.workshop_user?.short_name, r.workshop_user?.display_name,
+    ...lineBits, ...apprBits,
+    r.search_blob,
+  ].filter(Boolean).join(" ").toLowerCase();
+}
+
+function taInboxCard(r) {
+  const stage = itemStageGroup(r);
+  const detail = inboxUsefulDetail(r.my_pending_step || r.status_label || "", stage);
+  const search = esc(taSearchBlob(r) || inboxCardSearchBlob(r));
+  const projects = [...new Set((r.lines || []).map((ln) => (ln.project || "").trim()).filter(Boolean))];
+  const preview = (r.lines || []).map((ln) => ln.description || ln.part_number).filter(Boolean).slice(0, 2).join("; ");
+  const metaBits = [
+    r.initiator_name || "—",
+    projects.length ? projects.slice(0, 2).join(", ") : "",
+    r.total_qty != null ? `×${r.total_qty}` : "",
+    detail,
+  ].filter(Boolean);
+  return `<article class="req-card req-card-ta req-card-compact req-card--${esc(stage)}" role="link" tabindex="0" data-search="${search}" data-pending="${r.my_pending ? "1" : "0"}" data-stage="${esc(stage)}" data-date="${esc((r.form_date || "").slice(0, 10))}" data-status="${esc(r.status || "")}" onclick="navigate('#ta/${r.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();navigate('#ta/${r.id}')}">
+    <div class="req-card-top">
+      <span class="req-number">${esc(r.number)}</span>
+      <div class="req-card-badges">
+        ${r.my_pending ? `<span class="pill pill-warn">ждёт вас</span>` : ""}
+      </div>
+    </div>
+    <div class="req-title">${esc(r.title || "Акт приёма-передачи")}</div>
+    <div class="req-meta">${esc(metaBits.join(" · "))}${preview ? `<div class="muted" style="font-size:12px;margin-top:2px">${esc(preview)}</div>` : ""}</div>
   </article>`;
 }
 
@@ -2012,8 +2587,7 @@ function inboxUsefulDetail(detail, stageKey) {
     payment: ["оплата", "оплата / договор", "договор"],
     logistics: ["логистика"],
     closed: ["закрыт", "закрыты", "закрыто"],
-    ncr_assign: ["открытие", "назначение", "открытие / назначение"],
-    ncr_tech: ["у технологов", "технологи"],
+    ncr_tech: ["открытые", "открыт", "у технологов", "технологи"],
     ncr_close: ["согласование / закрытие", "закрытие отк"],
     ncr_closed: ["закрытые", "закрыт"],
     dr_approval: ["согласование", "на согласовании"],
@@ -2099,10 +2673,12 @@ async function renderInbox() {
   const otherTypeTabs = (state.requestTypes || [])
     .filter(t => t.code && t.code !== "pr")
     .map(t => [`type:${t.code}`, t.name]);
-  const typeTabs = [["all", "Все"], ["pr", "PR"], ["ncr", "NCR"], ["mr", "ПЗ"], ["dr", "ЗР КТД"], ["dwg", "Чертежи"], ["redline", "Red Line"], ["rw", "Rework"], ["wh", "Склад"], ["ack", "Ознакомление"], ...otherTypeTabs];
+  const typeTabs = [["all", "Все"], ["pr", "PR"], ["ncr", "NCR"], ["mr", "ПЗ"], ["dr", "ЗР КТД"], ["dwg", "Чертежи"], ["redline", "Red Line"], ["rw", "Rework"], ["wh", "Склад"], ["ack", "Ознакомление"], ["ecp", "ECP"], ["devcon", "DEV-CON"], ["ta", "Акт"], ["ic", "Входной контроль"], ...otherTypeTabs];
   let typeFilter = sessionStorage.getItem("inboxType") || "all";
   if (!typeTabs.some(([k]) => k === typeFilter)) typeFilter = "all";
   const minePr = inboxMinePrOn();
+  const prPeople = canFilterPrByPerson();
+  const person = prPeople ? inboxPrPersonFilter() : { initiator: "", buyer: "" };
   const exportScopes = [["all", "Все доступные"], ["pr", "PR"]];
   const exportActiveScope = typeFilter === "pr" ? "pr" : "all";
   const saved = loadInboxExportPrefs();
@@ -2119,24 +2695,78 @@ async function renderInbox() {
   const rwCols = orderedKanbanCols(RW_KANBAN_COLS, boardPrefs.rwCols);
   const whCols = orderedKanbanCols(WH_KANBAN_COLS, boardPrefs.whCols);
   const ackCols = orderedKanbanCols(ACK_KANBAN_COLS, boardPrefs.ackCols);
+  const ecpCols = orderedKanbanCols(ECP_KANBAN_COLS, boardPrefs.ecpCols);
+  const devconCols = orderedKanbanCols(DEVCON_KANBAN_COLS, boardPrefs.devconCols);
+  const taCols = orderedKanbanCols(TA_KANBAN_COLS, boardPrefs.taCols);
+  const icCols = orderedKanbanCols(IC_KANBAN_COLS, boardPrefs.icCols);
   const reqCols = orderedKanbanCols(REQUEST_KANBAN_COLS, boardPrefs.reqCols);
-  document.getElementById("headerActions").innerHTML =
-    `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#new-request')">+ Новая</button>
+  const mobileDash = isMobileAppLayout();
+  document.getElementById("headerActions").innerHTML = mobileDash
+    ? `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#new-request')">+ Создать</button>`
+    : `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#new-request')">+ Новая</button>
      <button type="button" class="btn btn-secondary btn-sm inbox-header-export" onclick="toggleInboxExportPanel()">Выгрузка Excel</button>`;
   document.getElementById("pageContent").innerHTML = `
-    <div class="inbox-page">
+    <div class="inbox-page${mobileDash ? " inbox-page--mobile" : ""}">
       <div class="inbox-toolbar">
-        <div class="inbox-tab-group">
+        ${mobileDash ? `
+        <div class="inbox-m-search-row">
+          <label class="inbox-search-wrap">
+            <input id="inboxSearch" class="input" type="search" value="${esc(searchQ)}"
+              placeholder="Поиск…" inputmode="search" enterkeyhint="search"
+              oninput="filterInboxBoard()" />
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm inbox-settings-btn" title="Настройки" aria-label="Настройки" onclick="openInboxBoardSettings()">⚙</button>
+        </div>
+        <div class="inbox-m-chips-row" role="toolbar" aria-label="Тип документа">
+          <div class="tabs inbox-m-chips">${typeTabs.map(([k, l]) =>
+            `<button type="button" class="tab${typeFilter === k ? " active" : ""}" onclick="setInboxFilter('inboxType','${k}')">${l}</button>`
+          ).join("")}</div>
+        </div>
+        <div class="inbox-m-actions-row">
+          <button type="button" class="tab${minePr ? " active" : ""}" title="Только мои PR" onclick="toggleInboxMinePr()">Мои PR</button>
+          ${prPeople ? `<details class="inbox-m-more-filters"${(person.initiator || person.buyer) ? " open" : ""}>
+            <summary>Люди</summary>
+            <div class="inbox-pr-people">
+              <label class="inbox-pr-person">
+                <span class="muted">Инициатор</span>
+                <select id="inboxPrInitiator" class="select" onchange="setInboxPrPerson('initiator', this.value)">
+                  <option value="">Все инициаторы</option>
+                </select>
+              </label>
+              <label class="inbox-pr-person">
+                <span class="muted">Закупщик</span>
+                <select id="inboxPrBuyer" class="select" onchange="setInboxPrPerson('buyer', this.value)">
+                  <option value="">Все закупщики</option>
+                </select>
+              </label>
+            </div>
+          </details>` : ""}
+        </div>` : `
+        <div class="inbox-tab-group inbox-tab-group--types">
           <span class="inbox-tab-label muted">Тип</span>
           <div class="tabs">${typeTabs.map(([k, l]) =>
             `<button type="button" class="tab${typeFilter === k ? " active" : ""}" onclick="setInboxFilter('inboxType','${k}')">${l}</button>`
           ).join("")}</div>
         </div>
-        <div class="inbox-tab-group">
+        <div class="inbox-tab-group inbox-tab-group--pr">
           <span class="inbox-tab-label muted">PR</span>
           <div class="tabs">
             <button type="button" class="tab${minePr ? " active" : ""}" title="Только PR, где вы инициатор" onclick="toggleInboxMinePr()">Мои PR</button>
           </div>
+          ${prPeople ? `<div class="inbox-pr-people">
+            <label class="inbox-pr-person">
+              <span class="muted">Инициатор</span>
+              <select id="inboxPrInitiator" class="select" onchange="setInboxPrPerson('initiator', this.value)">
+                <option value="">Все инициаторы</option>
+              </select>
+            </label>
+            <label class="inbox-pr-person">
+              <span class="muted">Закупщик</span>
+              <select id="inboxPrBuyer" class="select" onchange="setInboxPrPerson('buyer', this.value)">
+                <option value="">Все закупщики</option>
+              </select>
+            </label>
+          </div>` : ""}
         </div>
         <div class="inbox-toolbar-right">
           <label class="inbox-search-wrap">
@@ -2145,8 +2775,16 @@ async function renderInbox() {
               oninput="filterInboxBoard()" />
           </label>
           <button type="button" class="btn btn-secondary btn-sm inbox-settings-btn" title="Настройки дашборда" aria-label="Настройки дашборда" onclick="openInboxBoardSettings()">⚙ Настройки</button>
-        </div>
+        </div>`}
       </div>
+      <section id="statusStrip" class="status-strip card" aria-label="Статусы коллег">
+        <div class="status-strip-head">
+          <strong>Статусы</strong>
+          <span class="muted status-strip-hint">24 часа</span>
+          <button type="button" class="btn btn-link btn-sm" onclick="navigate('#statuses')">Открыть →</button>
+        </div>
+        <div id="statusStripBody" class="status-strip-body"><p class="muted status-strip-loading">Загрузка…</p></div>
+      </section>
       <div class="inbox-export card${exportOpen ? " is-open" : ""}" id="inboxExportPanel" ${exportOpen ? "" : "hidden"}>
         <div class="inbox-export-head">
           <strong>Параметры выгрузки</strong>
@@ -2228,6 +2866,7 @@ async function renderInbox() {
       <div id="inboxList"><p class="muted">Загрузка…</p></div>
     </div>`;
   applyInboxBoardPrefs(boardPrefs);
+  mountStatusStrip();
   restoreInboxExportPrefs(saved, exportActiveScope);
   syncExportDateControls();
   syncExportDocControls();
@@ -2240,13 +2879,30 @@ async function renderInbox() {
       items: (all || []).slice(0, 200).map(inboxItemForAi),
       total: (all || []).length,
     };
+    const personOn = !!(person.initiator || person.buyer);
+    fillInboxPrPersonSelects(all);
     let typed = all.filter((x) => itemMatchesType(x, typeFilter));
-    if (minePr) {
+    if (personOn) {
+      typed = all.filter((x) => prMatchesPerson(x, person));
+      if (minePr) typed = typed.filter((x) => isMyInitiatedPr(x));
+    } else if (minePr) {
       // Только PR, где текущий пользователь — инициатор.
       typed = typed.filter((x) => isMyInitiatedPr(x));
     }
     let boardHtml = "";
-    if (minePr) {
+    if (personOn) {
+      const who = inboxPrPersonLabel(all, person);
+      const title = person.initiator ? `PR инициатора ${who}` : `PR закупщика ${who}`;
+      const hint = person.initiator
+        ? "Показаны заявки на закуп, которые создал выбранный инициатор."
+        : "Показаны заявки на закуп, где выбранный сотрудник назначен закупщиком.";
+      boardHtml = `
+        <div class="stage-kanban-section stage-kanban-section--pr">
+          <h3 class="stage-kanban-heading"><span class="stage-kind-dot"></span>${esc(title)} · ${typed.length}</h3>
+          <p class="muted" style="margin:0 0 10px;font-size:13px">${hint}</p>
+          ${typed.length ? stageKanbanHtml(typed, prCols, prInboxCard) : `<div class="empty-state"><p>Нет PR у выбранного сотрудника</p></div>`}
+        </div>`;
+    } else if (minePr) {
       boardHtml = `
         <div class="stage-kanban-section stage-kanban-section--pr">
           <h3 class="stage-kanban-heading"><span class="stage-kind-dot"></span>Мои PR (инициатор) · ${typed.length}</h3>
@@ -2263,6 +2919,10 @@ async function renderInbox() {
       const rws = typed.filter((x) => x.kind === "rw");
       const whs = typed.filter((x) => x.kind === "wh");
       const acks = typed.filter((x) => x.kind === "ack");
+      const ecps = typed.filter((x) => x.kind === "ecp");
+      const devcons = typed.filter((x) => x.kind === "devcon");
+      const tas = typed.filter((x) => x.kind === "ta");
+      const ics = typed.filter((x) => x.kind === "ic");
       const reqs = typed.filter((x) => x.kind === "request" || !x.kind);
       const sections = {
         pr: `<div class="stage-kanban-section stage-kanban-section--pr">
@@ -2301,6 +2961,22 @@ async function renderInbox() {
           <h3 class="stage-kanban-heading"><span class="stage-kind-dot"></span>Ознакомление · ${acks.length}</h3>
           ${stageKanbanHtml(acks, ackCols, ackInboxCard)}
         </div>`,
+        ecp: `<div class="stage-kanban-section stage-kanban-section--ecp">
+          <h3 class="stage-kanban-heading"><span class="stage-kind-dot"></span>ECP · ${ecps.length}</h3>
+          ${stageKanbanHtml(ecps, ecpCols, ecpInboxCard)}
+        </div>`,
+        devcon: `<div class="stage-kanban-section stage-kanban-section--devcon">
+          <h3 class="stage-kanban-heading"><span class="stage-kind-dot"></span>DEV-CON · ${devcons.length}</h3>
+          ${stageKanbanHtml(devcons, devconCols, devconInboxCard)}
+        </div>`,
+        ta: `<div class="stage-kanban-section stage-kanban-section--ta">
+          <h3 class="stage-kanban-heading"><span class="stage-kind-dot"></span>Акт · ${tas.length}</h3>
+          ${stageKanbanHtml(tas, taCols, taInboxCard)}
+        </div>`,
+        ic: ics.length ? `<div class="stage-kanban-section stage-kanban-section--ic">
+          <h3 class="stage-kanban-heading"><span class="stage-kind-dot"></span>Входной контроль · ${ics.length}</h3>
+          ${stageKanbanHtml(ics, icCols, icInboxCard)}
+        </div>` : "",
         req: `<div class="stage-kanban-section stage-kanban-section--req">
           <h3 class="stage-kanban-heading"><span class="stage-kind-dot"></span>Заявки · ${reqs.length}</h3>
           ${stageKanbanHtml(reqs, reqCols, requestCard)}
@@ -2325,12 +3001,26 @@ async function renderInbox() {
       boardHtml = stageKanbanHtml(typed, whCols, whInboxCard);
     } else if (typeFilter === "ack") {
       boardHtml = stageKanbanHtml(typed, ackCols, ackInboxCard);
+    } else if (typeFilter === "ecp") {
+      boardHtml = stageKanbanHtml(typed, ecpCols, ecpInboxCard);
+    } else if (typeFilter === "devcon") {
+      boardHtml = stageKanbanHtml(typed, devconCols, devconInboxCard);
+    } else if (typeFilter === "ta") {
+      boardHtml = stageKanbanHtml(typed, taCols, taInboxCard);
+    } else if (typeFilter === "ic") {
+      boardHtml = stageKanbanHtml(typed, icCols, icInboxCard);
     } else {
       boardHtml = stageKanbanHtml(typed, reqCols, requestCard);
     }
-    document.getElementById("inboxList").innerHTML = (minePr || typed.length)
-      ? `${inboxMobileBoardHtml(typed)}<div class="inbox-desktop-board">${boardHtml}</div>`
-      : `<div class="empty-state"><p>Нет документов по выбранному типу</p></div>`;
+    const listHost = document.getElementById("inboxList");
+    if (!(minePr || typed.length)) {
+      listHost.innerHTML = `<div class="empty-state"><p>Нет документов по выбранному типу</p></div>`;
+    } else if (mobileDash) {
+      // На телефоне/планшете — только лента, без канбана (иначе горизонтальный ад).
+      listHost.innerHTML = inboxMobileBoardHtml(typed);
+    } else {
+      listHost.innerHTML = `<div class="inbox-desktop-board">${boardHtml}</div>`;
+    }
     if (searchQ) filterInboxBoard();
   } catch (e) {
     document.getElementById("inboxList").innerHTML =
@@ -2383,18 +3073,28 @@ function filterInboxBoard() {
     }
   });
   // Мобильные вертикальные списки
-  document.querySelectorAll(".inbox-mobile-list").forEach((list) => {
+  document.querySelectorAll(".inbox-m-list, .inbox-mobile-list").forEach((list) => {
     let visible = 0;
     list.querySelectorAll(".req-card").forEach((card) => {
       const show = !q || (card.dataset.search || "").includes(q);
       card.classList.toggle("hidden", !show);
       if (show) visible += 1;
     });
-    const section = list.closest(".inbox-mobile-section");
+    const group = list.closest(".inbox-m-group");
+    if (group) {
+      const countEl = group.querySelector(".inbox-m-group-count");
+      if (countEl) countEl.textContent = String(visible);
+      group.classList.toggle("is-empty", visible === 0);
+      return;
+    }
+    const section = list.closest(".inbox-m-section, .inbox-mobile-section");
+    const countEl = section?.querySelector(".inbox-m-count");
+    if (countEl) countEl.textContent = String(visible);
     const heading = section?.querySelector(".inbox-mobile-heading");
-    if (!heading) return;
-    const base = list.getAttribute("data-mobile-list") === "pending" ? "Мне согласовать" : "Остальные";
-    heading.textContent = `${base} · ${visible}`;
+    if (heading) {
+      const base = list.getAttribute("data-mobile-list") === "pending" ? "Мне согласовать" : "Остальные";
+      heading.textContent = `${base} · ${visible}`;
+    }
   });
 }
 
@@ -2609,7 +3309,10 @@ async function renderCreateRequestPicker() {
     if (k.techOnly && k.code === "dr" && !canDr) return false;
     if (k.techOnly && k.code === "rw" && !canRw) return false;
     if (k.techOnly && k.code === "redline" && !canRedline) return false;
-    if (k.techOnly && !["mr", "dr", "rw", "redline"].includes(k.code) && !canMr && !canDr && !canRw && !canRedline) return false;
+    if (k.techOnly && k.code === "ecp" && !currentUser?.can_create_ecp) return false;
+    if (k.techOnly && k.code === "devcon" && !currentUser?.can_create_devcon) return false;
+    if (k.technicianOnly && !currentUser?.can_create_ta) return false;
+    if (k.techOnly && !["mr", "dr", "rw", "redline", "ecp", "devcon"].includes(k.code) && !canMr && !canDr && !canRw && !canRedline) return false;
     if (k.designOnly && !canDwg) return false;
     return true;
   });
@@ -2629,6 +3332,13 @@ async function renderCreateRequestPicker() {
 async function renderFormsHub() {
   document.getElementById("pageTitle").textContent = "Формы";
   document.getElementById("headerActions").innerHTML = "";
+  if (currentUser && currentUser.can_pp == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+      renderNav();
+    } catch (_e) { /* ignore */ }
+  }
   const role = currentUser?.role;
   const access = {
     ncr: canAccessNcrNav(),
@@ -2639,6 +3349,11 @@ async function renderFormsHub() {
     rw: canAccessRwNav(),
     wh: canAccessWhNav(),
     ack: canAccessAckNav(),
+    ecp: !!currentUser?.can_ecp,
+    devcon: !!currentUser?.can_devcon,
+    ta: canAccessTaNav(),
+    ic: canAccessIcNav(),
+    pp: canAccessPpNav(),
   };
   const kinds = FORM_BOARD_KINDS.filter((k) => access[k.flag]);
   if (!kinds.length) {
@@ -3144,8 +3859,8 @@ function formatFileSize(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-async function authBlobUrl(path) {
-  const res = await fetch(path, { credentials: "same-origin", headers: authHeaders() });
+async function authBlobUrl(path, fetchOpts = {}) {
+  const res = await fetch(path, { credentials: "same-origin", headers: authHeaders(), cache: "no-store", ...fetchOpts });
   if (!res.ok) throw new Error("Не удалось загрузить файл");
   return URL.createObjectURL(await res.blob());
 }
@@ -3523,6 +4238,60 @@ async function renderKanban() {
   filterKanban();
 }
 
+function deptWorkloadCollapsedIds() {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem("deptWorkloadCollapsed") || "[]");
+    return new Set(Array.isArray(raw) ? raw.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDeptWorkloadCollapsed(ids) {
+  sessionStorage.setItem("deptWorkloadCollapsed", JSON.stringify([...ids]));
+}
+
+function applyDeptEmployeeCollapsed(card, collapsed) {
+  if (!card) return;
+  card.classList.toggle("is-collapsed", collapsed);
+  const chev = card.querySelector(".dept-emp-chevron");
+  if (chev) chev.textContent = collapsed ? "▸" : "▾";
+  const label = card.querySelector(".dept-emp-toggle-label");
+  if (label) label.textContent = collapsed ? "Развернуть" : "Свернуть";
+  card.querySelectorAll("[data-dept-toggle]").forEach((btn) => {
+    btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  });
+}
+
+function syncDeptWorkloadAllToggle() {
+  const btn = document.getElementById("deptWorkloadAllToggle");
+  if (!btn) return;
+  const cards = [...document.querySelectorAll(".dept-emp-card")];
+  const allClosed = cards.length > 0 && cards.every((card) => card.classList.contains("is-collapsed"));
+  btn.textContent = allClosed ? "Развернуть все" : "Свернуть все";
+}
+
+function toggleDeptEmployee(userId) {
+  const card = document.querySelector(`.dept-emp-card[data-dept-emp="${CSS.escape(String(userId))}"]`);
+  if (!card) return;
+  const collapsed = !card.classList.contains("is-collapsed");
+  applyDeptEmployeeCollapsed(card, collapsed);
+  const ids = deptWorkloadCollapsedIds();
+  if (collapsed) ids.add(String(userId));
+  else ids.delete(String(userId));
+  saveDeptWorkloadCollapsed(ids);
+  syncDeptWorkloadAllToggle();
+}
+
+function toggleAllDeptEmployees() {
+  const cards = [...document.querySelectorAll(".dept-emp-card")];
+  if (!cards.length) return;
+  const collapse = cards.some((card) => !card.classList.contains("is-collapsed"));
+  cards.forEach((card) => applyDeptEmployeeCollapsed(card, collapse));
+  saveDeptWorkloadCollapsed(collapse ? cards.map((card) => card.dataset.deptEmp) : []);
+  syncDeptWorkloadAllToggle();
+}
+
 async function renderDeptWorkload() {
   if (!currentUser?.can_department_workload) {
     document.getElementById("pageTitle").textContent = "Доступ ограничен";
@@ -3540,15 +4309,20 @@ async function renderDeptWorkload() {
       `<option value="${d.id}"${d.id === deptId ? " selected" : ""}>${esc(d.name)}</option>`
     ).join("");
     const kindTone = { ncr: "accent", mr: "warn", dr: "muted", dwg: "accent", rw: "warn", wh: "muted", pr: "accent", request: "muted" };
+    const collapsedIds = deptWorkloadCollapsedIds();
     const rows = (data.employees || []).map((emp) => {
       const items = emp.items || [];
+      const empName = emp.user?.short_name || emp.user?.display_name || "Сотрудник";
+      const job = emp.user?.job_title ? ` · ${esc(emp.user.job_title)}` : "";
       if (!items.length) {
-        return `<div class="card" style="padding:12px;margin-bottom:10px">
-          <div><strong>${esc(emp.user?.short_name || emp.user?.display_name)}</strong>
-            <span class="muted">${emp.user?.job_title ? ` · ${esc(emp.user.job_title)}` : ""}</span></div>
+        return `<div class="card dept-emp-empty" style="padding:12px;margin-bottom:10px">
+          <div><strong>${esc(empName)}</strong>
+            <span class="muted">${job}</span></div>
           <p class="muted" style="margin:8px 0 0">Нет активных задач</p>
         </div>`;
       }
+      const empId = String(emp.user?.id || "");
+      const collapsed = collapsedIds.has(empId);
       const list = items.map((it) => `
         <div class="list-row" style="align-items:flex-start;gap:8px;padding:8px 0;border-bottom:1px solid var(--border,#eee)">
           <div style="flex:1">
@@ -3562,15 +4336,27 @@ async function renderDeptWorkload() {
           </div>
           ${(it.can_reassign || (data.can_reassign && it.reassign_role)) ? `<button type="button" class="btn btn-secondary btn-sm" style="flex-shrink:0" onclick="openDeptReassign('${esc(deptId)}','${esc(it.kind)}','${esc(it.id)}','${esc(it.reassign_role)}','${esc(it.user_id)}','${esc(it.number)}')">Переназначить</button>` : ""}
         </div>`).join("");
-      return `<div class="card" style="padding:12px;margin-bottom:10px">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <div><strong>${esc(emp.user?.short_name || emp.user?.display_name)}</strong>
-            <span class="muted">${emp.user?.job_title ? ` · ${esc(emp.user.job_title)}` : ""}</span></div>
-          <span class="badge badge-warning">${items.length} активн.</span>
+      return `<div class="card dept-emp-card${collapsed ? " is-collapsed" : ""}" data-dept-emp="${esc(empId)}" style="padding:12px;margin-bottom:10px">
+        <div class="dept-emp-head">
+          <button type="button" class="dept-emp-toggle" data-dept-toggle aria-expanded="${collapsed ? "false" : "true"}" onclick="toggleDeptEmployee('${esc(empId)}')">
+            <span class="dept-emp-chevron" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
+            <span><strong>${esc(empName)}</strong><span class="muted">${job}</span></span>
+          </button>
+          <div class="dept-emp-head-side">
+            <span class="badge badge-warning">${items.length} активн.</span>
+            <button type="button" class="btn btn-secondary btn-sm" data-dept-toggle aria-expanded="${collapsed ? "false" : "true"}" onclick="toggleDeptEmployee('${esc(empId)}')">
+              <span class="dept-emp-toggle-label">${collapsed ? "Развернуть" : "Свернуть"}</span>
+            </button>
+          </div>
         </div>
-        <div style="margin-top:8px">${list}</div>
+        <div class="dept-emp-items">${list}</div>
       </div>`;
     }).join("") || `<p class="muted">В отделе нет активных сотрудников или задач.</p>`;
+    const hasLists = (data.employees || []).some((emp) => (emp.items || []).length);
+    const allClosed = hasLists && (data.employees || []).every((emp) => {
+      const items = emp.items || [];
+      return !items.length || collapsedIds.has(String(emp.user?.id || ""));
+    });
 
     document.getElementById("pageContent").innerHTML = `
       <div class="page-head" style="margin-bottom:12px">
@@ -3585,8 +4371,11 @@ async function renderDeptWorkload() {
           ${deptOpts || "<option>—</option>"}
         </select>
       </div>` : ""}
-      <div class="muted" style="margin-bottom:12px">
-        ${data.department ? `<strong>${esc(data.department.name)}</strong> · всего активных назначений: <strong>${data.total_items || 0}</strong>` : ""}
+      <div class="dept-workload-summary">
+        <div class="muted">
+          ${data.department ? `<strong>${esc(data.department.name)}</strong> · всего активных назначений: <strong>${data.total_items || 0}</strong>` : ""}
+        </div>
+        ${hasLists ? `<button type="button" class="btn btn-secondary btn-sm" id="deptWorkloadAllToggle" onclick="toggleAllDeptEmployees()">${allClosed ? "Развернуть все" : "Свернуть все"}</button>` : ""}
       </div>
       ${rows}`;
   } catch (e) {
@@ -3939,9 +4728,9 @@ function drawConference() {
       key < today ? "cal-cell-past" : "",
     ].filter(Boolean).join(" ");
     const chips = items.slice(0, 3).map(b => {
-      const label = `${b.start_time}–${b.end_time}${b.user ? ` · ${esc(b.user)}` : ""}`;
-      const title = [b.title, b.user].filter(Boolean).join(" · ");
-      return `<span class="cal-chip ${b.is_mine ? "cal-chip-mine" : "cal-chip-busy"}" title="${esc(title)}">${label}</span>`;
+      const label = `${b.start_time}–${b.end_time}${b.meeting_id ? " · Собрание" : (b.user ? ` · ${esc(b.user)}` : "")}`;
+      const title = [b.meeting_id ? "Собрание" : "", b.title, b.user].filter(Boolean).join(" · ");
+      return `<span class="cal-chip ${b.is_mine ? "cal-chip-mine" : "cal-chip-busy"}${b.meeting_id ? " cal-chip-meeting" : ""}" title="${esc(title)}">${label}</span>`;
     }).join("");
     const more = items.length > 3 ? `<span class="cal-more">+${items.length - 3} ещё</span>` : "";
     const count = items.length ? `<span class="cal-count">${items.length}</span>` : "";
@@ -3978,13 +4767,15 @@ function conferenceDayPanel(dayItems) {
   const isPast = key < conferenceState.today;
   const busy = dayItems.length
     ? `<div class="conf-slots">${dayItems.map(b => `
-        <div class="conf-slot${b.is_mine ? " conf-slot-mine" : ""}${b.is_past ? " conf-slot-past" : ""}">
+        <div class="conf-slot${b.is_mine ? " conf-slot-mine" : ""}${b.is_past ? " conf-slot-past" : ""}${b.meeting_id ? " conf-slot-meeting" : ""}">
           <div class="conf-slot-time">${b.start_time}–${b.end_time}</div>
           <div class="conf-slot-body">
-            <div class="conf-slot-title">${esc(b.title || "Без темы")}</div>
-            <div class="list-muted">${esc(b.user || "—")}${b.is_mine ? " · моя бронь" : ""}</div>
+            <div class="conf-slot-title">${b.meeting_id ? `<span class="pill pill-accent">Собрание</span> ` : ""}${esc(b.title || "Без темы")}</div>
+            <div class="list-muted">${b.meeting_id ? "Организатор: " : ""}${esc(b.user || "—")}${b.meeting_id ? ` · участников: ${b.meeting_participants || 0}` : (b.is_mine ? " · моя бронь" : "")}</div>
           </div>
-          ${b.can_cancel ? `<button type="button" class="btn btn-secondary btn-sm" onclick="cancelConferenceBooking('${b.id}')">Снять</button>` : ""}
+          ${b.meeting_id
+            ? `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#meeting/${b.meeting_id}')">Открыть</button>`
+            : (b.can_cancel ? `<button type="button" class="btn btn-secondary btn-sm" onclick="cancelConferenceBooking('${b.id}')">Снять</button>` : "")}
         </div>`).join("")}</div>`
     : `<p class="list-muted">Зал свободен весь день.</p>`;
 
@@ -4006,7 +4797,11 @@ function conferenceDayPanel(dayItems) {
             <input type="time" id="confEnd" class="form-input" step="300" value="${def.end}">
           </div>
         </div>
-        <button type="button" class="btn btn-primary" onclick="bookConference('${key}')">Забронировать</button>
+        <div class="conf-form-actions">
+          <button type="button" class="btn btn-primary" onclick="bookConference('${key}')">Забронировать</button>
+          <button type="button" class="btn btn-secondary" onclick="meetingFromConference('${key}')">Созвать собрание</button>
+        </div>
+        <p class="list-muted conf-form-hint">«Забронировать» — просто занять зал. «Созвать собрание» — выбрать участников: зал забронируется сам, людям придёт приглашение и напоминание за час.</p>
       </div>`;
 
   return `
@@ -4042,6 +4837,378 @@ async function cancelConferenceBooking(bookingId) {
     toast("Бронь снята", "success");
     await loadConferenceMonth();
     drawConference();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+/* ===== Собрания: созыв участников, место, напоминание за час ===== */
+
+const meetingState = { scope: "upcoming", all: false };
+let meetingForm = null;
+
+function meetingShiftDay(key, delta) {
+  const d = new Date(`${key}T00:00:00`);
+  d.setDate(d.getDate() + delta);
+  return confDayKey(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function meetingDayHeading(day, today) {
+  const d = new Date(`${day}T00:00:00`);
+  const weekday = Number.isNaN(d.getTime()) ? "" : WEEKDAYS_RU[(d.getDay() + 6) % 7];
+  const label = `${confDayLabel(day)}${weekday ? `, ${weekday}` : ""}`;
+  if (day === today) return `Сегодня · ${label}`;
+  if (day === meetingShiftDay(today, 1)) return `Завтра · ${label}`;
+  if (day === meetingShiftDay(today, -1)) return `Вчера · ${label}`;
+  return label;
+}
+
+function meetingPlaceHtml(m) {
+  return m.place_kind === "conference"
+    ? `<span class="meeting-place meeting-place--conf">Конференц-зал</span>`
+    : `<span class="meeting-place">${esc(m.place_label || "—")}</span>`;
+}
+
+function meetingBadgesHtml(m) {
+  const out = [];
+  if (m.state === "live") out.push(`<span class="pill pill-ok">Идёт сейчас</span>`);
+  if (m.state === "cancelled") out.push(`<span class="pill pill-danger">Отменено</span>`);
+  if (m.my_role === "organizer") out.push(`<span class="pill pill-accent">Вы организатор</span>`);
+  return out.join(" ");
+}
+
+function meetingCardHtml(m) {
+  return `<button type="button" class="meeting-card${m.state === "cancelled" ? " is-cancelled" : ""}${m.state === "live" ? " is-live" : ""}" onclick="navigate('#meeting/${m.id}')">
+    <div class="meeting-card-time"><strong>${esc(m.start_time)}</strong><span>${esc(m.end_time)}</span></div>
+    <div class="meeting-card-body">
+      <div class="meeting-card-title">${esc(m.title)} ${meetingBadgesHtml(m)}</div>
+      <div class="meeting-card-meta">${meetingPlaceHtml(m)}<span>Организатор: ${esc(m.organizer?.short_name || "—")}</span><span>Участников: ${m.participant_count}</span></div>
+    </div>
+  </button>`;
+}
+
+async function renderMeetings() {
+  document.getElementById("pageTitle").textContent = "Собрания";
+  document.getElementById("headerActions").innerHTML =
+    `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#meetings/new')">Созвать собрание</button>`;
+  const content = document.getElementById("pageContent");
+  content.innerHTML = `<div class="card"><p class="list-muted">Загрузка…</p></div>`;
+  let data;
+  try {
+    data = await api(`/api/meetings?scope=${meetingState.scope}&all=${meetingState.all ? "true" : "false"}`);
+  } catch (e) {
+    content.innerHTML = `<div class="card"><p class="form-error">${esc(e.message)}</p></div>`;
+    return;
+  }
+  const groups = [];
+  for (const m of data.items || []) {
+    const last = groups[groups.length - 1];
+    if (last && last.day === m.day) last.items.push(m);
+    else groups.push({ day: m.day, items: [m] });
+  }
+  const empty = meetingState.scope === "past"
+    ? "Прошедших собраний пока нет."
+    : "Ближайших собраний нет. Нажмите «Созвать собрание», чтобы пригласить коллег.";
+  content.innerHTML = `
+    <div class="card meeting-board">
+      <div class="meeting-board-head">
+        <div class="tabs" style="margin-bottom:0">
+          <button type="button" class="tab${meetingState.scope === "upcoming" ? " active" : ""}" onclick="setMeetingScope('upcoming')">Предстоящие</button>
+          <button type="button" class="tab${meetingState.scope === "past" ? " active" : ""}" onclick="setMeetingScope('past')">Прошедшие и отменённые</button>
+        </div>
+        ${data.can_view_all ? `<label class="checkbox-label"><input type="checkbox" ${meetingState.all ? "checked" : ""} onchange="setMeetingAll(this.checked)"> Все собрания компании</label>` : ""}
+      </div>
+      <p class="list-muted" style="margin:10px 0 14px">${meetingState.all ? "Показаны все собрания компании." : "Здесь собрания, куда вы приглашены или которые созвали сами."} За час до начала всем участникам приходит напоминание.</p>
+      ${groups.length
+        ? groups.map((g) => `<section class="meeting-day">
+            <h3 class="meeting-day-title">${esc(meetingDayHeading(g.day, data.today))}</h3>
+            <div class="meeting-day-list">${g.items.map(meetingCardHtml).join("")}</div>
+          </section>`).join("")
+        : `<div class="empty-state"><p>${empty}</p></div>`}
+    </div>`;
+}
+
+function setMeetingScope(scope) {
+  meetingState.scope = scope;
+  renderMeetings();
+}
+
+function setMeetingAll(value) {
+  meetingState.all = !!value;
+  renderMeetings();
+}
+
+async function renderMeetingDetail(meetingId) {
+  document.getElementById("pageTitle").textContent = "Собрание";
+  document.getElementById("headerActions").innerHTML = "";
+  const content = document.getElementById("pageContent");
+  content.innerHTML = `<div class="card"><p class="list-muted">Загрузка…</p></div>`;
+  let m;
+  try {
+    m = await api(`/api/meetings/${meetingId}`);
+  } catch (e) {
+    content.innerHTML = `<div class="card"><p class="form-error">${esc(e.message)}</p></div>`;
+    return;
+  }
+  document.getElementById("pageTitle").textContent = m.title;
+  document.getElementById("headerActions").innerHTML = `
+    ${m.can_edit ? `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#meeting/${m.id}/edit')">Изменить</button>` : ""}
+    ${m.can_cancel ? `<button type="button" class="btn btn-danger btn-sm" onclick="cancelMeeting('${m.id}')">Отменить собрание</button>` : ""}`;
+  const people = (m.participants || []).map((p) =>
+    `<li class="meeting-person"><strong>${esc(p.short_name || p.display_name)}</strong>${p.job_title ? `<span class="list-muted">${esc(p.job_title)}</span>` : ""}</li>`).join("");
+  content.innerHTML = `
+    <div class="card meeting-detail">
+      <div class="meeting-detail-head">
+        <h2 class="meeting-detail-title">${esc(m.title)}</h2>
+        <div>${meetingBadgesHtml(m)}</div>
+      </div>
+      <dl class="meeting-facts">
+        <dt>Когда</dt><dd>${esc(m.when_label)}</dd>
+        <dt>Где</dt><dd>${meetingPlaceHtml(m)}${m.place_kind === "conference" && m.state !== "cancelled" ? ` <button type="button" class="btn btn-link btn-sm" onclick="openMeetingInConference('${m.day}')">Показать в расписании зала</button>` : ""}</dd>
+        <dt>Организатор</dt><dd>${esc(m.organizer?.short_name || "—")}${m.organizer?.job_title ? ` <span class="list-muted">· ${esc(m.organizer.job_title)}</span>` : ""}</dd>
+        ${m.agenda ? `<dt>Повестка</dt><dd class="meeting-agenda">${esc(m.agenda)}</dd>` : ""}
+      </dl>
+      <h3 class="card-title" style="margin-top:18px">Участники (${m.participant_count})</h3>
+      <ul class="meeting-people">${people || `<li class="list-muted">—</li>`}</ul>
+    </div>`;
+}
+
+function openMeetingInConference(day) {
+  const [y, mo] = day.split("-").map(Number);
+  conferenceState.year = y;
+  conferenceState.month = mo - 1;
+  conferenceState.selected = day;
+  navigate("#conference");
+}
+
+async function cancelMeeting(meetingId) {
+  if (!await confirmModal("Отменить собрание? Участники получат уведомление, бронь конференц-зала снимется.", "Отмена собрания", true)) return;
+  try {
+    await api(`/api/meetings/${meetingId}/cancel`, { method: "POST" });
+    toast("Собрание отменено, участники уведомлены", "success");
+    renderMeetingDetail(meetingId);
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+function meetingFromConference(day) {
+  const start = document.getElementById("confStart")?.value || "";
+  const end = document.getElementById("confEnd")?.value || "";
+  const title = document.getElementById("confTitle")?.value || "";
+  sessionStorage.setItem("meetingPrefill", JSON.stringify({ day, start, end, title }));
+  navigate("#meetings/new");
+}
+
+function meetingDefaultWindow() {
+  const p = companyDateParts(new Date());
+  const today = `${p.year}-${p.month}-${p.day}`;
+  let start = Math.ceil((Number(p.hour) * 60 + Number(p.minute) + 15) / 30) * 30;
+  let day = today;
+  if (start > 21 * 60) {
+    day = meetingShiftDay(today, 1);
+    start = 10 * 60;
+  }
+  return { day, start: confMinToTime(start), end: confMinToTime(start + 60) };
+}
+
+async function renderMeetingForm(meetingId) {
+  const isNew = !meetingId;
+  document.getElementById("pageTitle").textContent = isNew ? "Созвать собрание" : "Изменить собрание";
+  document.getElementById("headerActions").innerHTML = "";
+  const content = document.getElementById("pageContent");
+  content.innerHTML = `<div class="card"><p class="list-muted">Загрузка…</p></div>`;
+  let users, m = null;
+  try {
+    [users, m] = await Promise.all([
+      api("/api/users/directory"),
+      isNew ? Promise.resolve(null) : api(`/api/meetings/${meetingId}`),
+    ]);
+  } catch (e) {
+    content.innerHTML = `<div class="card"><p class="form-error">${esc(e.message)}</p></div>`;
+    return;
+  }
+  if (m && !m.can_edit) {
+    toast("Это собрание уже нельзя изменить", "error");
+    return navigate(`#meeting/${m.id}`);
+  }
+  let prefill = null;
+  if (isNew) {
+    try { prefill = JSON.parse(sessionStorage.getItem("meetingPrefill") || "null"); } catch { prefill = null; }
+    sessionStorage.removeItem("meetingPrefill");
+  }
+  const def = meetingDefaultWindow();
+  const v = m
+    ? { title: m.title, agenda: m.agenda, day: m.day, start: m.start_time, end: m.end_time, place_kind: m.place_kind, place: m.place }
+    : {
+        title: prefill?.title || "",
+        agenda: "",
+        day: prefill?.day || def.day,
+        start: prefill?.start || def.start,
+        end: prefill?.end || def.end,
+        place_kind: "conference",
+        place: "",
+      };
+  meetingForm = {
+    id: meetingId,
+    users: (users || []).filter((u) => u.id !== currentUser?.id),
+    selected: new Set((m?.participants || []).map((p) => p.id)),
+    query: "",
+  };
+  const depts = [...new Map(meetingForm.users.filter((u) => u.department_id).map((u) => [u.department_id, u.department_name || "Отдел"])).entries()]
+    .sort((a, b) => a[1].localeCompare(b[1], "ru"));
+
+  content.innerHTML = `
+    <div class="card meeting-form">
+      <div class="form-group">
+        <label class="form-label" for="mtTitle">Название собрания *</label>
+        <input id="mtTitle" class="form-input" maxlength="256" value="${esc(v.title)}" placeholder="Например: планёрка по проекту Sena">
+      </div>
+      <div class="meeting-form-when">
+        <div class="form-group">
+          <label class="form-label" for="mtDay">Дата *</label>
+          <input id="mtDay" type="date" class="form-input" value="${esc(v.day)}" onchange="refreshMeetingConfBusy()">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="mtStart">С *</label>
+          <input id="mtStart" type="time" step="300" class="form-input" value="${esc(v.start)}">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="mtEnd">До *</label>
+          <input id="mtEnd" type="time" step="300" class="form-input" value="${esc(v.end)}">
+        </div>
+      </div>
+      <div class="form-group">
+        <span class="form-label">Место *</span>
+        <div class="meeting-place-choice">
+          <label class="meeting-place-option"><input type="radio" name="mtPlace" value="conference" ${v.place_kind === "conference" ? "checked" : ""} onchange="onMeetingPlaceChange()">
+            <span><strong>Конференц-зал</strong><small>Зал забронируется сам и появится в его расписании</small></span></label>
+          <label class="meeting-place-option"><input type="radio" name="mtPlace" value="other" ${v.place_kind === "other" ? "checked" : ""} onchange="onMeetingPlaceChange()">
+            <span><strong>Другое место</strong><small>Цех, кабинет, онлайн — участники получат уведомление</small></span></label>
+        </div>
+        <input id="mtPlaceText" class="form-input${v.place_kind === "other" ? "" : " hidden"}" maxlength="256" value="${esc(v.place)}" placeholder="Где проходит собрание">
+        <div id="mtConfBusy" class="meeting-conf-busy${v.place_kind === "conference" ? "" : " hidden"}"></div>
+      </div>
+      <div class="form-group">
+        <span class="form-label">Участники * <span class="list-muted" id="mtCount"></span></span>
+        <div id="mtChosen" class="meeting-chosen"></div>
+        <div class="meeting-people-tools">
+          <input id="mtSearch" class="form-input" placeholder="Поиск по имени, должности или отделу" oninput="meetingForm.query=this.value;drawMeetingPeople()">
+          ${depts.length ? `<select id="mtDept" class="select"><option value="">Добавить весь отдел…</option>${depts.map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join("")}</select>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="addMeetingDept()">Добавить</button>` : ""}
+        </div>
+        <div id="mtPeople" class="meeting-people-pick"></div>
+        <p class="list-muted" style="margin:6px 0 0;font-size:12px">Вы — организатор, вас добавлять не нужно.</p>
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="mtAgenda">Повестка <span class="list-muted">(необязательно)</span></label>
+        <textarea id="mtAgenda" class="textarea" rows="3" maxlength="4000" placeholder="Что обсуждаем">${esc(v.agenda)}</textarea>
+      </div>
+      <div class="toolbar">
+        <button type="button" class="btn btn-secondary" onclick="navigate('${isNew ? "#meetings" : `#meeting/${meetingId}`}')">Отмена</button>
+        <button type="button" class="btn btn-primary" onclick="saveMeeting()">${isNew ? "Созвать собрание" : "Сохранить изменения"}</button>
+      </div>
+      <p class="list-muted" style="margin:8px 0 0;font-size:12px">${isNew ? "Участники сразу получат приглашение, а за час до начала — напоминание." : "Если поменяется время или место, участники получат уведомление об изменении."}</p>
+    </div>`;
+  drawMeetingPeople();
+  refreshMeetingConfBusy();
+}
+
+function drawMeetingPeople() {
+  if (!meetingForm) return;
+  const q = (meetingForm.query || "").trim().toLowerCase();
+  const list = meetingForm.users.filter((u) => !q
+    || [u.display_name, u.job_title, u.department_name, u.login].filter(Boolean).join(" ").toLowerCase().includes(q));
+  const box = document.getElementById("mtPeople");
+  if (box) {
+    box.innerHTML = list.length
+      ? list.map((u) => `<label class="meeting-pick-row"><input type="checkbox" ${meetingForm.selected.has(u.id) ? "checked" : ""} onchange="toggleMeetingPerson('${u.id}', this.checked)">
+          <span><strong>${esc(u.display_name)}</strong><small>${esc([u.job_title, u.department_name].filter(Boolean).join(" · ") || "—")}</small></span></label>`).join("")
+      : `<p class="list-muted" style="padding:8px">Никого не нашли</p>`;
+  }
+  drawMeetingChosen();
+}
+
+function drawMeetingChosen() {
+  const chosen = meetingForm.users.filter((u) => meetingForm.selected.has(u.id));
+  const count = document.getElementById("mtCount");
+  if (count) count.textContent = chosen.length ? `· выбрано ${chosen.length}` : "";
+  const box = document.getElementById("mtChosen");
+  if (!box) return;
+  box.innerHTML = chosen.length
+    ? chosen.map((u) => `<span class="meeting-chip">${esc(u.display_name)}<button type="button" aria-label="Убрать" onclick="toggleMeetingPerson('${u.id}', false, true)">×</button></span>`).join("")
+    : `<span class="list-muted">Пока никого. Отметьте людей в списке ниже.</span>`;
+}
+
+function toggleMeetingPerson(userId, on, redraw = false) {
+  if (on) meetingForm.selected.add(userId);
+  else meetingForm.selected.delete(userId);
+  if (redraw) drawMeetingPeople();
+  else drawMeetingChosen();
+}
+
+function addMeetingDept() {
+  const deptId = document.getElementById("mtDept")?.value;
+  if (!deptId) return toast("Выберите отдел", "error");
+  for (const u of meetingForm.users) if (u.department_id === deptId) meetingForm.selected.add(u.id);
+  document.getElementById("mtDept").value = "";
+  drawMeetingPeople();
+}
+
+function meetingPlaceKind() {
+  return document.querySelector('input[name="mtPlace"]:checked')?.value || "";
+}
+
+function onMeetingPlaceChange() {
+  const kind = meetingPlaceKind();
+  document.getElementById("mtPlaceText")?.classList.toggle("hidden", kind !== "other");
+  document.getElementById("mtConfBusy")?.classList.toggle("hidden", kind !== "conference");
+  if (kind === "other") document.getElementById("mtPlaceText")?.focus();
+  refreshMeetingConfBusy();
+}
+
+async function refreshMeetingConfBusy() {
+  const box = document.getElementById("mtConfBusy");
+  const day = document.getElementById("mtDay")?.value || "";
+  if (!box || meetingPlaceKind() !== "conference" || !day) return;
+  const [y, mo] = day.split("-").map(Number);
+  box.innerHTML = `<span class="list-muted">Проверяю занятость зала…</span>`;
+  try {
+    const data = await api(`/api/conference/bookings?year=${y}&month=${mo}`);
+    if (document.getElementById("mtDay")?.value !== day) return;
+    const busy = (data.items || [])
+      .filter((b) => b.day === day && !(meetingForm?.id && b.meeting_id === meetingForm.id))
+      .sort((a, b) => confTimeToMin(a.start_time) - confTimeToMin(b.start_time));
+    box.innerHTML = busy.length
+      ? `<span class="list-muted">Зал в этот день занят:</span> ${busy.map((b) => `<span class="cal-chip cal-chip-busy" title="${esc(b.title || "")}">${b.start_time}–${b.end_time}${b.user ? ` · ${esc(b.user)}` : ""}</span>`).join(" ")}`
+      : `<span class="list-muted">Зал в этот день свободен.</span>`;
+  } catch (e) {
+    box.innerHTML = `<span class="form-error">${esc(e.message)}</span>`;
+  }
+}
+
+async function saveMeeting() {
+  const body = {
+    title: document.getElementById("mtTitle")?.value.trim() || "",
+    agenda: document.getElementById("mtAgenda")?.value.trim() || "",
+    day: document.getElementById("mtDay")?.value || "",
+    start_time: (document.getElementById("mtStart")?.value || "").slice(0, 5),
+    end_time: (document.getElementById("mtEnd")?.value || "").slice(0, 5),
+    place_kind: meetingPlaceKind(),
+    place: document.getElementById("mtPlaceText")?.value.trim() || "",
+    participant_ids: [...meetingForm.selected],
+  };
+  if (!body.title) return toast("Укажите название собрания", "error");
+  if (!body.day || !body.start_time || !body.end_time) return toast("Укажите дату и время", "error");
+  if (confTimeToMin(body.end_time) <= confTimeToMin(body.start_time)) return toast("Время «До» должно быть позже «С»", "error");
+  if (body.place_kind === "other" && !body.place) return toast("Укажите место собрания", "error");
+  if (!body.participant_ids.length) return toast("Добавьте хотя бы одного участника", "error");
+  try {
+    const saved = meetingForm.id
+      ? await api(`/api/meetings/${meetingForm.id}`, { method: "PATCH", body: JSON.stringify(body) })
+      : await api("/api/meetings", { method: "POST", body: JSON.stringify(body) });
+    toast(meetingForm.id ? "Собрание обновлено" : "Собрание создано, участники получили приглашение", "success");
+    navigate(`#meeting/${saved.id}`);
   } catch (e) {
     toast(e.message, "error");
   }
@@ -4554,6 +5721,231 @@ async function renderKpiEmployee(userId) {
 
 /* ===== Все пользователи: список сотрудников с переходом в личный чат ===== */
 
+function statusExpiresLabel(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  if (s < 60) return "меньше минуты";
+  if (s < 3600) return `${Math.floor(s / 60)} мин`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return m ? `${h} ч ${m} мин` : `${h} ч`;
+}
+
+function statusFirstName(u) {
+  const short = (u?.short_name || "").trim();
+  if (short) return short.split(/\s+/)[0];
+  const full = (u?.display_name || "").trim();
+  return full.split(/\s+/)[0] || "Коллега";
+}
+
+function statusCardHtml(s, { compact = false } = {}) {
+  const u = s.user || {};
+  const name = u.short_name || u.display_name || "Коллега";
+  const mood = s.mood || "";
+  const mine = !!s.is_mine;
+  return `<article class="status-card${compact ? " status-card-compact" : ""}${mine ? " is-mine" : ""}">
+    <div class="status-card-top">
+      <div class="status-avatar-ring" title="${esc(name)}">${userAvatarHtml(u, compact ? "sm" : "md", false, u.id, { openPhoto: true })}</div>
+      <div class="status-card-meta">
+        <div class="status-card-name">${esc(name)}${mine ? ` <span class="badge">вы</span>` : ""}</div>
+        <div class="status-card-ttl muted">ещё ${esc(statusExpiresLabel(s.expires_in_seconds))}</div>
+      </div>
+    </div>
+    <div class="status-card-text">${mood ? `<span class="status-mood">${esc(mood)}</span> ` : ""}${esc(s.text)}</div>
+  </article>`;
+}
+
+function statusStoryChipHtml(s) {
+  const u = s.user || {};
+  const name = statusFirstName(u);
+  const mood = s.mood || "";
+  const mine = !!s.is_mine;
+  const text = String(s.text || "").trim();
+  const tip = esc(`${u.short_name || u.display_name || name}: ${text}`);
+  return `<div class="status-story-wrap${mine ? " is-mine" : ""}">
+    <button type="button" class="status-story${mine ? " is-mine" : ""}" title="${tip}" onclick="openStatusPeek('${esc(s.id)}')">
+      <span class="status-story-top">
+        <span class="status-avatar-ring">${userAvatarHtml(u, "md", false, u.id, { openPhoto: true })}</span>
+        ${mood ? `<span class="status-story-mood" aria-hidden="true">${esc(mood)}</span>` : ""}
+      </span>
+      <span class="status-story-name">${esc(name)}</span>
+      <span class="status-story-text">${esc(text)}</span>
+    </button>
+    ${mine ? `<button type="button" class="status-story-delete" title="Удалить статус" aria-label="Удалить статус" onclick="event.stopPropagation();clearMyStatus(true)">×</button>` : ""}
+  </div>`;
+}
+
+function openStatusPeek(id) {
+  const items = window._statusFeed?.items || [];
+  const s = items.find((x) => x.id === id);
+  if (!s) return navigate("#statuses");
+  const u = s.user || {};
+  const name = u.short_name || u.display_name || "Коллега";
+  const mine = !!s.is_mine;
+  openModal(
+    name,
+    `<div class="status-peek">
+      <div class="status-peek-head">
+        <div class="status-avatar-ring">${userAvatarHtml(u, "lg", false, u.id, { openPhoto: true })}</div>
+        <div>
+          <div class="status-peek-name">${esc(name)}</div>
+          <div class="muted">ещё ${esc(statusExpiresLabel(s.expires_in_seconds))}</div>
+        </div>
+      </div>
+      <p class="status-peek-text">${s.mood ? `<span class="status-mood">${esc(s.mood)}</span> ` : ""}${esc(s.text)}</p>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Закрыть</button>
+     ${mine ? `<button type="button" class="btn btn-danger" onclick="clearMyStatus(true)">Удалить</button>` : ""}
+     <button type="button" class="btn btn-primary" onclick="closeModal();navigate('#statuses')">Все статусы</button>`
+  );
+  hydrateSecureImages(document.getElementById("modalBody"));
+}
+
+function statusComposeHtml(meta, mine) {
+  const presets = meta?.presets || [];
+  const moods = meta?.moods || [];
+  return `<div class="status-compose card">
+    <h3 class="card-title" style="margin-top:0">Мой статус <span class="muted" style="font-weight:500;font-size:13px">· 24 часа</span></h3>
+    ${mine ? `<div class="status-mine-preview">${statusCardHtml(mine)}
+      <button type="button" class="btn btn-danger btn-sm" onclick="clearMyStatus(true)">Удалить статус</button></div>` : `<p class="muted" style="margin-top:0">Напишите, где вы или чем поделиться — коллеги увидят на дашборде.</p>`}
+    <div class="status-presets">
+      ${presets.map((p, i) => `<button type="button" class="status-preset" data-preset="${i}" onclick="applyStatusPresetIdx(${i})">${esc(`${p.mood || ""} ${p.text || ""}`.trim())}</button>`).join("")}
+    </div>
+    <div class="status-mood-row" role="group" aria-label="Настроение">
+      <button type="button" class="status-mood-btn" data-mood="" onclick="pickStatusMood(this)">—</button>
+      ${moods.map((m) => `<button type="button" class="status-mood-btn" data-mood="${esc(m)}" onclick="pickStatusMood(this)">${esc(m)}</button>`).join("")}
+    </div>
+    <input type="hidden" id="statusMood" value="" />
+    <textarea id="statusText" class="textarea" rows="2" maxlength="280" placeholder="Например: уехал на склад, буду в 13:00"></textarea>
+    <div class="toolbar" style="gap:8px;margin-top:8px">
+      <button type="button" class="btn btn-primary" onclick="publishStatus()">Опубликовать</button>
+      <span id="statusCharCount" class="muted">0 / 280</span>
+    </div>
+  </div>`;
+}
+
+function applyStatusPresetIdx(idx) {
+  const p = (window._statusFeed?.presets || [])[idx];
+  if (!p) return;
+  applyStatusPreset(p.mood || "", p.text || "");
+}
+
+function applyStatusPreset(mood, text) {
+  const moodEl = document.getElementById("statusMood");
+  const textEl = document.getElementById("statusText");
+  if (moodEl) moodEl.value = mood || "";
+  if (textEl) {
+    textEl.value = text || "";
+    textEl.dispatchEvent(new Event("input"));
+  }
+  document.querySelectorAll(".status-mood-btn").forEach((btn) => {
+    btn.classList.toggle("is-active", (btn.dataset.mood || "") === (mood || ""));
+  });
+}
+
+function pickStatusMood(btn) {
+  const mood = btn?.dataset?.mood || "";
+  const moodEl = document.getElementById("statusMood");
+  if (moodEl) moodEl.value = mood;
+  document.querySelectorAll(".status-mood-btn").forEach((b) => {
+    b.classList.toggle("is-active", b === btn);
+  });
+}
+
+function bindStatusCompose() {
+  const textEl = document.getElementById("statusText");
+  const countEl = document.getElementById("statusCharCount");
+  if (!textEl) return;
+  const sync = () => {
+    if (countEl) countEl.textContent = `${textEl.value.length} / 280`;
+  };
+  textEl.addEventListener("input", sync);
+  sync();
+}
+
+async function publishStatus() {
+  const text = (document.getElementById("statusText")?.value || "").trim();
+  const mood = document.getElementById("statusMood")?.value || "";
+  if (!text) return toast("Напишите текст статуса", "error");
+  try {
+    await api("/api/statuses", { method: "POST", body: JSON.stringify({ text, mood }) });
+    toast("Статус опубликован на 24 часа", "success");
+    if (location.hash === "#statuses") renderStatuses();
+    else if (location.hash === "#inbox" || !location.hash) mountStatusStrip();
+    else navigate("#statuses");
+  } catch (e) {
+    toast(e.message || "Не удалось опубликовать", "error");
+  }
+}
+
+async function clearMyStatus(confirmDelete = false) {
+  if (confirmDelete && !window.confirm("Удалить ваш статус?")) return;
+  try {
+    await api("/api/statuses/me", { method: "DELETE" });
+    toast("Статус удалён", "success");
+    try { closeModal(); } catch (_e) { /* no modal */ }
+    if (location.hash === "#statuses") renderStatuses();
+    else if (document.getElementById("statusStripBody")) mountStatusStrip();
+    else if (location.hash === "#inbox" || !location.hash) mountStatusStrip();
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function mountStatusStrip() {
+  const body = document.getElementById("statusStripBody");
+  if (!body) return;
+  try {
+    const data = await api("/api/statuses");
+    window._statusFeed = data;
+    const items = data.items || [];
+    const mine = data.mine;
+    const others = items.filter((s) => !s.is_mine);
+    body.innerHTML = `
+      <div class="status-strip-track">
+        <button type="button" class="status-story status-story-add" onclick="navigate('#statuses')" title="${mine ? "Обновить свой статус" : "Написать статус"}">
+          <span class="status-story-top">
+            <span class="status-avatar-ring status-avatar-ring-add">${userAvatarHtml(currentUser, "md")}</span>
+            <span class="status-story-plus" aria-hidden="true">+</span>
+          </span>
+          <span class="status-story-name">${mine ? "Мой" : "Статус"}</span>
+          <span class="status-story-text muted">${mine ? "обновить" : "написать"}</span>
+        </button>
+        ${mine ? statusStoryChipHtml(mine) : ""}
+        ${others.slice(0, 16).map(statusStoryChipHtml).join("")}
+        ${!items.length ? `<span class="status-strip-empty muted">Пока тихо — напишите первый статус</span>` : ""}
+      </div>`;
+    hydrateSecureImages(body);
+  } catch (e) {
+    body.innerHTML = `<p class="muted status-strip-loading">${esc(e.message || "Нет доступа")}</p>`;
+  }
+}
+
+async function renderStatuses() {
+  document.getElementById("pageTitle").textContent = "Статусы";
+  document.getElementById("headerActions").innerHTML =
+    `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#inbox')">← Дашборд</button>`;
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  try {
+    const data = await api("/api/statuses");
+    window._statusFeed = data;
+    const items = data.items || [];
+    document.getElementById("pageContent").innerHTML = `
+      <div class="statuses-page">
+        ${statusComposeHtml(data, data.mine)}
+        <div class="card" style="padding:16px">
+          <h3 class="card-title" style="margin-top:0">Сейчас у коллег <span class="muted" style="font-weight:500;font-size:13px">· исчезают через 24 часа</span></h3>
+          ${items.length
+            ? `<div class="status-feed">${items.map((s) => statusCardHtml(s)).join("")}</div>`
+            : `<div class="empty-state"><p>Активных статусов нет. Опубликуйте первый!</p></div>`}
+        </div>
+      </div>`;
+    bindStatusCompose();
+    hydrateSecureImages(document.getElementById("pageContent"));
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
+  }
+}
+
 async function renderPeople() {
   document.getElementById("pageTitle").textContent = "Все пользователи";
   document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка сотрудников…</p></div>`;
@@ -4594,7 +5986,7 @@ function peopleCardHtml(u) {
     ? `<span class="badge">Это вы</span>`
     : `<button type="button" class="btn btn-secondary btn-sm" onclick="openDmChannel('${u.id}')">Написать</button>`;
   return `<article class="card people-card" data-search="${search}" data-dept="${esc(u.department_name || "")}">
-    ${userAvatarHtml(u, "xl", true, u.id)}
+    ${userAvatarHtml(u, "xl", false, u.id, { openPhoto: true })}
     <div class="people-card-name">${esc(name)}</div>
     <div class="people-card-title">${esc(title || "—")}</div>
     <div class="people-card-dept">${esc(u.department_name || "Без отдела")}</div>
@@ -4649,7 +6041,7 @@ async function renderChat() {
           </div>
           <label class="btn btn-secondary btn-sm chat-attach-btn" title="Прикрепить файл (PNG, PDF и др.)">
             📎
-            <input id="chatAttachInput" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.xlsx,.pptx,.txt,.csv,.zip,image/*" hidden disabled onchange="onChatFilesSelected(this)" />
+            <input id="chatAttachInput" type="file" multiple accept="${DOC_UPLOAD_ACCEPT_CHAT}" hidden disabled onchange="onChatFilesSelected(this)" />
           </label>
           <button id="chatSend" type="button" class="btn btn-primary btn-sm" onclick="sendChat()" disabled>Отправить</button>
         </div>
@@ -4839,6 +6231,12 @@ function entityDocHash(entityType, entityId) {
     rw: "rw",
     wh: "wh",
     project: "project",
+    ack: "ack",
+    ecp: "ecp",
+    devcon: "devcon",
+    ta: "ta",
+    ts: "ts",
+    redline: "redline",
   };
   const kind = map[entityType];
   return kind ? `#${kind}/${entityId}` : null;
@@ -4880,6 +6278,7 @@ async function openChat(channelId, name) {
   if (attachInput) attachInput.disabled = true;
   window._activeChat = channelId;
   window._chatPendingFiles = [];
+  window._chatUploadTarget = null;
   window._chatOldestAt = null;
   window._chatHasMore = false;
   renderChatAttachPreview();
@@ -4952,7 +6351,7 @@ function entitySideChatHtml(entityType, entityId, title, placeholder) {
         </div>
         <label class="btn btn-secondary btn-sm chat-attach-btn" title="Прикрепить файл">
           📎
-          <input id="chatAttachInput" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.xlsx,.pptx,.txt,.csv,.zip,image/*" hidden disabled onchange="onChatFilesSelected(this)" />
+          <input id="chatAttachInput" type="file" multiple accept="${DOC_UPLOAD_ACCEPT_CHAT}" hidden disabled onchange="onChatFilesSelected(this)" />
         </label>
         <button id="chatSend" type="button" class="btn btn-primary btn-sm" onclick="sendChat()" disabled>Отправить</button>
       </div>
@@ -5522,9 +6921,24 @@ function connectChatSocket(channelId, openSeq) {
   };
 }
 
+const CHAT_ATTACH_MAX_BYTES = 25 * 1024 * 1024;
+const CHAT_ATTACH_EXT = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".txt", ".csv", ".zip"];
+
 function onChatFilesSelected(input) {
-  const picked = [...(input.files || [])];
+  const all = [...(input.files || [])];
   input.value = "";
+  const picked = all.filter((f) => {
+    const name = (f.name || "").toLowerCase();
+    if (!CHAT_ATTACH_EXT.some((ext) => name.endsWith(ext))) {
+      toast(`«${f.name}»: такой формат в чат не прикрепить. Можно PDF, картинки, Word/Excel/PPT, txt/csv, zip`, "error");
+      return false;
+    }
+    if (f.size > CHAT_ATTACH_MAX_BYTES) {
+      toast(`«${f.name}» весит ${(f.size / 1048576).toFixed(1)} МБ — в чат можно до 25 МБ. Сожмите файл или разбейте на части`, "error");
+      return false;
+    }
+    return true;
+  });
   if (!picked.length) return;
   const cur = window._chatPendingFiles || [];
   const next = [...cur, ...picked].slice(0, 10);
@@ -5537,6 +6951,7 @@ function removeChatPendingFile(idx) {
   const files = window._chatPendingFiles || [];
   files.splice(idx, 1);
   window._chatPendingFiles = files;
+  if (!files.length) window._chatUploadTarget = null;
   renderChatAttachPreview();
 }
 
@@ -5563,23 +6978,37 @@ async function sendChat() {
   if (!channelId || (!body && !files.length)) return;
   const sendBtn = document.getElementById("chatSend");
   if (sendBtn) sendBtn.disabled = true;
+  const sendLabel = sendBtn?.textContent;
   try {
     if (files.length) {
-      const msg = await api(
-        `/api/chats/channels/${channelId}/messages?allow_empty=${body ? "0" : "1"}`,
-        { method: "POST", body: JSON.stringify({ body }) }
-      );
-      if (window._activeChat === channelId) upsertChatMessage(msg);
+      const pending = window._chatUploadTarget;
+      let msgId = !body && pending?.channelId === channelId ? pending.messageId : null;
+      if (!msgId) {
+        const msg = await api(
+          `/api/chats/channels/${channelId}/messages?allow_empty=${body ? "0" : "1"}`,
+          { method: "POST", body: JSON.stringify({ body }) }
+        );
+        if (window._activeChat === channelId) upsertChatMessage(msg);
+        msgId = msg.id;
+        if (input) input.value = "";
+      }
+      window._chatUploadTarget = { channelId, messageId: msgId };
       const fd = new FormData();
       files.forEach((f) => fd.append("files", f));
-      const updated = await uploadWithProgress(
-        `/api/chats/channels/${channelId}/messages/${msg.id}/attachments`,
-        fd
-      );
+      let updated;
+      try {
+        updated = await uploadWithProgress(
+          `/api/chats/channels/${channelId}/messages/${msgId}/attachments`,
+          fd,
+          (p) => { if (sendBtn) sendBtn.textContent = `Файл ${p}%`; }
+        );
+      } catch (e) {
+        throw new Error(`Файл не прикрепился: ${e.message || "ошибка загрузки"}. Нажмите «Отправить» ещё раз — файл добавится к этому же сообщению`);
+      }
+      window._chatUploadTarget = null;
       if (window._activeChat === channelId) upsertChatMessage(updated);
       window._chatPendingFiles = [];
       renderChatAttachPreview();
-      if (input) input.value = "";
       return;
     }
     if (
@@ -5599,7 +7028,10 @@ async function sendChat() {
   } catch (e) {
     toast(e.message || "Не удалось отправить", "error");
   } finally {
-    if (sendBtn) sendBtn.disabled = false;
+    if (sendBtn) {
+      sendBtn.disabled = false;
+      if (sendLabel) sendBtn.textContent = sendLabel;
+    }
   }
 }
 
@@ -5612,7 +7044,7 @@ async function renderProfile() {
     <div class="profile-page card max-w-form">
       <div class="profile-edit-head">
         <div class="profile-avatar-upload">
-          ${userAvatarHtml(p, "xl")}
+          ${userAvatarHtml(p, "xl", false, p.id, { openPhoto: true })}
           <label class="btn btn-secondary btn-sm profile-avatar-btn">
             Загрузить фото
             <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" hidden onchange="uploadAvatar(this)" />
@@ -5673,26 +7105,33 @@ async function renderProfile() {
 async function uploadAvatar(input) {
   const file = input.files?.[0];
   if (!file) return;
+  const maxMb = 5;
+  if (file.size > maxMb * 1024 * 1024) {
+    toast(`Файл больше ${maxMb} МБ`, "error");
+    input.value = "";
+    return;
+  }
   const fd = new FormData();
-  fd.append("file", file);
+  fd.append("file", file, file.name || "avatar.jpg");
+  const btn = input.closest("label");
+  if (btn) btn.classList.add("is-busy");
   try {
-    const res = await fetch("/api/profile/avatar", {
+    const data = await api("/api/profile/avatar", {
       method: "POST",
-      credentials: "same-origin",
-      headers: authHeaders(),
       body: fd,
+      timeout: 60000,
+      dedupeKey: "profile:avatar",
     });
-    const text = await res.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
-    if (!res.ok) throw new Error((data && data.detail) || text || res.statusText);
     currentUser = data;
     renderSidebarUser();
+    toast("Аватар обновлён", "success");
     renderRoute();
   } catch (err) {
     toast(err.message || "Не удалось загрузить аватар", "error");
+  } finally {
+    if (btn) btn.classList.remove("is-busy");
+    input.value = "";
   }
-  input.value = "";
 }
 
 async function saveProfile(e) {
@@ -5776,7 +7215,7 @@ async function renderAdminUsers() {
     <div class="card-grid card-grid-2">
       <div class="card">
         <h3 class="card-title">Сотрудники (${users.length})</h3>
-        ${users.map(u => `<div class="list-row"><span><strong>${esc(u.display_name)}</strong><br><span class="list-muted">${esc(u.login)}${u.email ? ` · ${esc(u.email)}` : " · без email"} · ${esc(u.job_title || "без должности")} · ${esc(ROLE_LABELS[u.role] || u.role)} · ${esc(u.department?.name || state.departments.find(d => d.id === u.department_id)?.name || "без отдела")}${u.is_active ? "" : " · отключён"}</span></span><span class="admin-actions"><button class="btn btn-secondary btn-sm" onclick="openEditUser('${u.id}')">Изменить</button>${u.is_active ? `<button class="btn btn-danger btn-sm" onclick="deactivateUser('${u.id}')">Отключить</button>` : `<button class="btn btn-success btn-sm" onclick="reactivateUser('${u.id}')">Включить</button>`}</span></div>`).join("")}
+        ${users.map(u => `<div class="list-row"><span><strong>${esc(u.display_name)}</strong><br><span class="list-muted">${esc(u.login)}${u.email ? ` · ${esc(u.email)}` : " · без email"} · ${esc(u.job_title || "без должности")} · ${esc(ROLE_LABELS[u.role] || u.role)} · ${esc(u.department?.name || state.departments.find(d => d.id === u.department_id)?.name || "без отдела")}${u.is_active ? "" : " · отключён"}</span></span><span class="admin-actions"><button class="btn btn-secondary btn-sm" onclick="openEditUser('${u.id}')">Изменить</button>${u.is_active ? `<button class="btn btn-danger btn-sm" onclick="deactivateUser('${u.id}')">Отключить</button>` : `<button class="btn btn-success btn-sm" onclick="reactivateUser('${u.id}')">Включить</button>`}${u.id === currentUser?.id ? "" : `<button class="btn btn-danger btn-sm" onclick="purgeUser('${u.id}')">Удалить</button>`}</span></div>`).join("")}
       </div>
       <div class="card">
         <h3 class="card-title">Добавить пользователя</h3>
@@ -7190,15 +8629,28 @@ async function requestDesktopNotificationPermission() {
   return perm === "granted";
 }
 
+function notifAlertKey(n) {
+  return `${n.id}:${n.event_count || 1}:${n.updated_at || n.created_at || ""}`;
+}
+
+function notifDesktopTag(n) {
+  if (n.entity_type && n.entity_id) return `wiretech-${n.entity_type}-${n.entity_id}`;
+  return `wiretech-${n.id}`;
+}
+
 function showDesktopNotification(n) {
   if (!getNotifAlertPrefs().desktop || !desktopNotificationSupported()) return;
   if (Notification.permission !== "granted") return;
   const meta = notifTypeMeta(n.type);
+  const count = Number(n.event_count || 1);
+  const body = count > 1
+    ? `${count} событий · ${n.body || n.title || meta.label}`
+    : (n.body || meta.label);
   try {
     const popup = new Notification(n.title || meta.label, {
-      body: n.body || meta.label,
+      body,
       icon: "/static/images/favicon.png",
-      tag: `wiretech-${n.id}`,
+      tag: notifDesktopTag(n),
       requireInteraction: String(n.type || "").startsWith("sla."),
     });
     popup.onclick = () => {
@@ -7225,7 +8677,7 @@ function pulseNotificationBadge() {
 async function primeNotificationAlerts() {
   try {
     const items = await api("/api/notifications?unread_only=true&limit=50");
-    items.forEach(n => seenNotificationIds.add(n.id));
+    items.forEach(n => seenNotificationIds.add(notifAlertKey(n)));
     notificationAlertsPrimed = true;
   } catch {}
 }
@@ -7238,8 +8690,8 @@ async function checkForNewNotificationAlerts() {
   }
   try {
     const items = await api("/api/notifications?unread_only=true&limit=20");
-    const fresh = items.filter(n => !seenNotificationIds.has(n.id));
-    items.forEach(n => seenNotificationIds.add(n.id));
+    const fresh = items.filter(n => !seenNotificationIds.has(notifAlertKey(n)));
+    items.forEach(n => seenNotificationIds.add(notifAlertKey(n)));
     if (!fresh.length) return;
 
     playNotificationSound();
@@ -7248,7 +8700,8 @@ async function checkForNewNotificationAlerts() {
 
     const latest = fresh[0];
     if (location.hash !== "#notifications" && latest) {
-      toast(`Новое уведомление: ${latest.title}`, "info");
+      const cnt = Number(latest.event_count || 1);
+      toast(cnt > 1 ? `Обновление: ${latest.title} (${cnt})` : `Новое уведомление: ${latest.title}`, "info");
     }
     if (location.hash === "#notifications" && document.getElementById("notifList")) {
       loadNotificationsList();
@@ -7314,6 +8767,9 @@ const NOTIF_TYPE_META = {
   "deletion_request": { label: "Запрос на удаление", icon: "🗑", tone: "warning" },
   "deletion_approved": { label: "Удаление одобрено", icon: "✓", tone: "success" },
   "deletion_rejected": { label: "Удаление отклонено", icon: "×", tone: "danger" },
+  "ecp": { label: "ECP", icon: "✍", tone: "warning" },
+  "devcon": { label: "DEV-CON", icon: "✍", tone: "warning" },
+  "meeting": { label: "Собрание", icon: "📅", tone: "accent" },
   "edit_request": { label: "Запрос на редактирование", icon: "✎", tone: "warning" },
   "edit_approved": { label: "Редактирование одобрено", icon: "✓", tone: "success" },
   "edit_rejected": { label: "Редактирование отклонено", icon: "×", tone: "danger" },
@@ -7441,7 +8897,7 @@ async function renderRegistersHub() {
   document.getElementById("pageTitle").textContent = "Регистры";
   document.getElementById("headerActions").innerHTML = "";
   // Обновить флаги (закуп / ОТК), если ещё нет.
-  if (currentUser && (currentUser.can_pr_register == null || currentUser.can_ncr_register == null || currentUser.can_rw_register == null)) {
+  if (currentUser && (currentUser.can_pr_register == null || currentUser.can_ncr_register == null || currentUser.can_rw_register == null || currentUser.can_otk_datasheets == null || currentUser.can_ic_register == null || currentUser.can_pp_register == null)) {
     try {
       const me = await api("/api/auth/me");
       Object.assign(currentUser, me);
@@ -7452,6 +8908,9 @@ async function renderRegistersHub() {
   const canPr = !!(currentUser?.can_pr_register || isAdmin);
   const canNcr = currentUser?.can_ncr_register !== false;
   const canRw = !!(currentUser?.can_rw_register || currentUser?.can_create_rw || currentUser?.is_otk || isAdmin);
+  const canDatasheets = !!(currentUser?.can_otk_datasheets || isAdmin);
+  const canIcReg = !!(currentUser?.can_ic_register || currentUser?.can_ic || currentUser?.is_otk || isAdmin);
+  const canPpReg = !!(currentUser?.can_pp_register || currentUser?.can_pp || currentUser?.is_otk || isAdmin);
   const items = [
     {
       code: "pr",
@@ -7486,6 +8945,30 @@ async function renderRegistersHub() {
       visible: canNcr,
     },
     {
+      code: "ic",
+      title: "Регистр входного контроля",
+      desc: "Журнал ОТК: поставки, брак, NCR, листы передачи. Старые записи из журнала + новые из системы.",
+      route: "#registers/ic",
+      ready: true,
+      visible: canIcReg,
+    },
+    {
+      code: "pp",
+      title: "Регистр паспортов изделий",
+      desc: "Журнал ОТК: контроль и выпуск продукции. Поиск и Excel. Доступ — ОТК, руководство, админ.",
+      route: "#registers/pp",
+      ready: true,
+      visible: canPpReg,
+    },
+    {
+      code: "otk-datasheets",
+      title: "Даташиты ОТК",
+      desc: "Библиотека даташитов по проектам: просмотр и скачивание. Правки — глава ОТК.",
+      route: "#otk-datasheets",
+      ready: true,
+      visible: canDatasheets,
+    },
+    {
       code: "ecp",
       title: "Регистр ECP",
       desc: "Скоро: единый журнал ECP.",
@@ -7497,7 +8980,7 @@ async function renderRegistersHub() {
   document.getElementById("pageContent").innerHTML = `
     <div class="page-head">
       <h1 class="page-title">Регистры</h1>
-      <p class="muted">Журналы по вашему отделу. У закупа — PR, у технологов — Rework и Проекты, у ОТК — NCR.</p>
+      <p class="muted">Журналы по вашему отделу. У закупа — PR, у технологов — Rework и Проекты, у ОТК — NCR, входной контроль и паспорта изделий.</p>
     </div>
     ${items.length ? `<div class="registers-grid">
       ${items.map(item => item.ready
@@ -7748,6 +9231,229 @@ async function downloadRwRegisterExcel() {
   }
 }
 
+function ncrRegisterFiltersFromSession() {
+  try {
+    const raw = sessionStorage.getItem("ncrRegisterFilters");
+    if (raw) return JSON.parse(raw) || {};
+  } catch { /* ignore */ }
+  // миграция со старых ключей
+  return {
+    q: sessionStorage.getItem("ncrRegisterQ") || "",
+    statuses: sessionStorage.getItem("ncrRegisterStatus")
+      ? [sessionStorage.getItem("ncrRegisterStatus")]
+      : [],
+  };
+}
+
+function saveNcrRegisterFilters(f) {
+  sessionStorage.setItem("ncrRegisterFilters", JSON.stringify(f || {}));
+  sessionStorage.removeItem("ncrRegisterQ");
+  sessionStorage.removeItem("ncrRegisterStatus");
+}
+
+function readNcrRegisterFilters() {
+  const statuses = [...document.querySelectorAll("#ncrRegFilterStatuses input[type=checkbox]:checked")]
+    .map((el) => el.value)
+    .filter(Boolean);
+  const dispositions = [...document.querySelectorAll("#ncrRegFilterDispositions input[type=checkbox]:checked")]
+    .map((el) => el.value)
+    .filter(Boolean);
+  return {
+    q: (document.getElementById("ncrRegFilterQ")?.value || "").trim(),
+    dateFrom: document.getElementById("ncrRegFilterDateFrom")?.value || "",
+    dateTo: document.getElementById("ncrRegFilterDateTo")?.value || "",
+    year: document.getElementById("ncrRegFilterYear")?.value || "",
+    source: document.getElementById("ncrRegFilterSource")?.value || "",
+    statuses,
+    dispositions,
+  };
+}
+
+function ncrRegisterSearchBlob(r) {
+  const kindLabel = r.ncr_kind === "external" ? "внешний" : r.ncr_kind === "internal" ? "внутренний" : "";
+  return [
+    r.display_number, r.number, r.product_name, r.part_name, r.ncr_title, r.serial_number,
+    r.nonconformity, r.root_cause, r.supplier_name, r.disposition, r.doc_number,
+    r.register_status, r.comment, r.initiator, r.crm_status_label, r.crm_status,
+    r.ncr_kind, kindLabel,
+  ].filter(Boolean).join(" ").toLowerCase();
+}
+
+function ncrRegisterMatchesFilters(r, f) {
+  const date = (r.date || "").slice(0, 10);
+  if (f.dateFrom && (!date || date < f.dateFrom)) return false;
+  if (f.dateTo && (!date || date > f.dateTo)) return false;
+  if (f.year && String(r.year_yy || "") !== String(f.year)) return false;
+  if (f.source === "system" && !r.ncr_id) return false;
+  if (f.source === "legacy" && r.ncr_id) return false;
+  if (f.source === "internal" && r.ncr_kind !== "internal") return false;
+  if (f.source === "external" && r.ncr_kind !== "external") return false;
+  if ((f.statuses || []).length) {
+    const st = (r.register_status || "").trim();
+    if (!f.statuses.includes(st)) return false;
+  }
+  if ((f.dispositions || []).length) {
+    const d = (r.disposition || "").trim();
+    if (!f.dispositions.includes(d)) return false;
+  }
+  const q = (f.q || "").toLowerCase().trim();
+  if (!q) return true;
+  const blob = ncrRegisterSearchBlob(r);
+  return q.split(/\s+/).filter(Boolean).every((tok) => blob.includes(tok));
+}
+
+function ncrRegisterKindLabel(r) {
+  if (r.ncr_kind === "external") return "Внешний";
+  if (r.ncr_id || r.ncr_kind === "internal") return "Внутренний";
+  return "—"; // старый журнал без карточки
+}
+
+function ncrRegisterFormLinkMap(r) {
+  const byCode = {};
+  const byNumber = {};
+  for (const link of r.form_links || []) {
+    if (!link || !link.href) continue;
+    if (link.code) byCode[String(link.code).toUpperCase()] = link;
+    if (link.number) byNumber[String(link.number).trim().toUpperCase()] = link;
+  }
+  return { byCode, byNumber };
+}
+
+function ncrRegisterFormAnchor(link, label) {
+  const href = link.href || "";
+  const text = label || link.number || link.code || "форма";
+  return `<a href="${esc(href)}" onclick="event.preventDefault();navigate('${esc(href)}')"><span class="pill">${esc(text)}</span></a>`;
+}
+
+function ncrRegisterDispositionCell(r) {
+  const raw = (r.disposition || "").trim();
+  if (!raw) return `<span class="muted">—</span>`;
+  const { byCode } = ncrRegisterFormLinkMap(r);
+  const parts = raw.split(/[,;/]+/).map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return `<span class="muted">—</span>`;
+  return parts.map((code) => {
+    const link = byCode[code.toUpperCase()];
+    if (link) return ncrRegisterFormAnchor(link, code);
+    return `<span class="pill">${esc(code)}</span>`;
+  }).join(" ");
+}
+
+function ncrRegisterDocNumberCell(r) {
+  const raw = (r.doc_number || "").trim();
+  if (!raw) return `<span class="muted">—</span>`;
+  const { byNumber, byCode } = ncrRegisterFormLinkMap(r);
+  const parts = raw.split(/[,;/]+/).map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return `<span class="muted">—</span>`;
+  return parts.map((num) => {
+    const upper = num.toUpperCase();
+    let link = byNumber[upper];
+    if (!link) {
+      // fallback: единственная форма по disposition, если номер один
+      const codes = Object.keys(byCode);
+      if (codes.length === 1) link = byCode[codes[0]];
+    }
+    if (link) {
+      return `<a href="${esc(link.href)}" onclick="event.preventDefault();navigate('${esc(link.href)}')">${esc(num)}</a>`;
+    }
+    return esc(num);
+  }).join(", ");
+}
+
+function ncrRegisterTableHtml(items, canEdit) {
+  const cols = canEdit ? 14 : 13;
+  if (!items.length) {
+    return `<div class="card table-wrap ncr-register-wrap">
+      <table class="table ncr-register"><tbody>
+        <tr><td colspan="${cols}" class="muted">Нет записей по текущим фильтрам</td></tr>
+      </tbody></table></div>`;
+  }
+  return `<div class="card table-wrap ncr-register-wrap">
+    <table class="table ncr-register">
+      <thead><tr>
+        <th style="width:44px">№</th>
+        <th style="width:96px">Дата / Date</th>
+        <th style="width:118px">NCR</th>
+        <th style="width:100px">Тип</th>
+        <th style="width:150px">Продукт</th>
+        <th style="width:190px">Наименование NCR</th>
+        <th style="width:140px">Серийный номер</th>
+        <th style="min-width:260px">Несоответствие</th>
+        <th style="width:170px">Причина / Root Cause</th>
+        <th style="width:150px">Поставщик / Supplier</th>
+        <th style="width:110px">Решение</th>
+        <th style="width:120px">№ документа</th>
+        <th style="width:120px">Статус / Status</th>
+        ${canEdit ? `<th style="width:90px"></th>` : ""}
+      </tr></thead>
+      <tbody>
+        ${items.map((r, idx) => {
+          const kind = ncrRegisterKindLabel(r);
+          const kindPill = kind === "Внешний"
+            ? `<span class="pill pill-warn">Внешний</span>`
+            : kind === "Внутренний"
+              ? `<span class="pill pill-accent">Внутренний</span>`
+              : `<span class="muted">—</span>`;
+          return `
+          <tr>
+            <td>${idx + 1}</td>
+            <td style="white-space:nowrap">${r.date ? formatDate(r.date) : "—"}</td>
+            <td>${r.ncr_id
+              ? `<a href="#ncr/${r.ncr_id}" onclick="event.preventDefault();navigate('#ncr/${r.ncr_id}')"><strong>${esc(r.display_number)}</strong></a>`
+              : `<strong>${esc(r.display_number)}</strong><div class="muted" style="font-size:11px">журнал ОТК</div>`}</td>
+            <td>${kindPill}</td>
+            <td>${esc(r.product_name || "—")}</td>
+            <td>${esc(r.ncr_title || r.part_name || "—")}</td>
+            <td>${esc(r.serial_number || "—")}</td>
+            <td>${ncrRegisterLongCell(r.nonconformity, 220)}</td>
+            <td>${ncrRegisterLongCell(r.root_cause, 120)}</td>
+            <td>${esc(r.supplier_name || "—")}</td>
+            <td>${ncrRegisterDispositionCell(r)}</td>
+            <td>${ncrRegisterDocNumberCell(r)}</td>
+            <td>${r.register_status ? `<span class="pill">${esc(r.register_status)}</span>` : `<span class="muted">—</span>`}</td>
+            ${canEdit ? `<td><button type="button" class="btn btn-secondary btn-sm" onclick="openNcrRegisterEdit('${r.id}')">Изменить</button></td>` : ""}
+          </tr>`;
+        }).join("")}
+      </tbody>
+    </table>
+  </div>`;
+}
+
+function paintNcrRegisterFiltered() {
+  const data = window._ncrRegister;
+  const host = document.getElementById("ncrRegisterBody");
+  const countEl = document.getElementById("ncrRegisterFilterCount");
+  if (!data || !host) return;
+  const all = data._allItems || data.items || [];
+  const f = readNcrRegisterFilters();
+  saveNcrRegisterFilters(f);
+  const filtered = all.filter((r) => ncrRegisterMatchesFilters(r, f));
+  if (countEl) {
+    countEl.innerHTML = `Показано <strong>${filtered.length}</strong> из ${all.length}. Фильтры комбинируются.`;
+  }
+  host.innerHTML = ncrRegisterTableHtml(filtered, !!data.can_edit_register);
+}
+
+function filterNcrRegister() {
+  paintNcrRegisterFiltered();
+}
+
+function clearNcrRegisterFilters() {
+  const q = document.getElementById("ncrRegFilterQ");
+  const df = document.getElementById("ncrRegFilterDateFrom");
+  const dt = document.getElementById("ncrRegFilterDateTo");
+  const year = document.getElementById("ncrRegFilterYear");
+  const source = document.getElementById("ncrRegFilterSource");
+  if (q) q.value = "";
+  if (df) df.value = "";
+  if (dt) dt.value = "";
+  if (year) year.value = "";
+  if (source) source.value = "";
+  document.querySelectorAll("#ncrRegFilterStatuses input[type=checkbox], #ncrRegFilterDispositions input[type=checkbox]")
+    .forEach((el) => { el.checked = false; });
+  saveNcrRegisterFilters({});
+  paintNcrRegisterFiltered();
+}
+
 async function renderNcrRegister() {
   document.getElementById("pageTitle").textContent = "Регистр NCR";
   if (currentUser && currentUser.can_ncr_register == null) {
@@ -7770,74 +9476,82 @@ async function renderNcrRegister() {
     <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Регистры</button>
     <button type="button" class="btn btn-secondary btn-sm" onclick="downloadNcrRegisterExcel()">Скачать Excel</button>
     ${canCreateNcr ? `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#ncr/new')">+ Новый NCR</button>` : ""}`;
-  const q = sessionStorage.getItem("ncrRegisterQ") || "";
-  const st = sessionStorage.getItem("ncrRegisterStatus") || "";
   document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка регистра…</p></div>`;
   try {
-    const data = await api(`/api/ncr/register?${new URLSearchParams({ ...(q ? { q } : {}), ...(st ? { status: st } : {}) })}`);
+    const data = await api("/api/ncr/register");
+    data._allItems = data.items || [];
     window._ncrRegister = data;
-    const items = data.items || [];
+    const saved = ncrRegisterFiltersFromSession();
     const statuses = data.statuses || [];
+    const dispositions = data.dispositions || [];
+    const years = [...new Set((data._allItems || []).map((r) => r.year_yy).filter(Boolean))]
+      .sort()
+      .reverse();
+    const statusChecks = statuses.map((s) => {
+      const on = Array.isArray(saved.statuses) && saved.statuses.includes(s.name);
+      return `<label class="ncr-filter-check"><input type="checkbox" value="${esc(s.name)}"${on ? " checked" : ""} onchange="filterNcrRegister()" /> ${esc(s.name)}</label>`;
+    }).join("");
+    const dispChecks = dispositions.map((d) => {
+      const on = Array.isArray(saved.dispositions) && saved.dispositions.includes(d);
+      return `<label class="ncr-filter-check"><input type="checkbox" value="${esc(d)}"${on ? " checked" : ""} onchange="filterNcrRegister()" /> ${esc(d)}</label>`;
+    }).join("");
     document.getElementById("pageContent").innerHTML = `
       <div class="page-head">
         <button type="button" class="btn btn-link" onclick="navigate('#registers')">← Регистры</button>
         <h1 class="page-title">Регистр NCR</h1>
-        <p class="muted">Единый журнал: ${data.total || 0} записей — ${data.in_system || 0} из системы (номер открывает карточку) и ${data.legacy || 0} старых из журнала ОТК.
-          Следующий номер: <strong>${esc(data.next_display_number || "—")}</strong>${data.last_display_number ? ` · последний выданный: <strong>${esc(data.last_display_number)}</strong>` : ""}.
-          ${data.can_edit_register ? "Строки правит ОТК; поля, которые ведёт карточка NCR, обновляются из неё автоматически." : "Редактирование регистра — у ОТК."}</p>
+        <p class="muted">Один регистр на все NCR: внутренние и внешние идут <strong>в одной нумерации</strong> по порядку.
+          Всего <strong>${data.total || 0}</strong> —
+          <strong>${data.in_system || 0}</strong> из системы и
+          <strong>${data.legacy || 0}</strong> из старого журнала ОТК.
+          Следующий номер: <strong>${esc(data.next_display_number || "—")}</strong>${data.last_display_number ? ` · последний: <strong>${esc(data.last_display_number)}</strong>` : ""}.
+          ${data.can_edit_register ? "Строки правит ОТК." : "Редактирование — у ОТК."}</p>
       </div>
-      <div class="card" style="padding:16px;margin-bottom:12px">
-        <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-          <input id="ncrRegisterQ" class="input" style="min-width:220px;flex:1" placeholder="Поиск по номеру, продукту, детали, несоответствию…" value="${esc(q)}"
-            onkeydown="if(event.key==='Enter'){sessionStorage.setItem('ncrRegisterQ',this.value.trim());renderRoute()}" />
-          <select id="ncrRegisterStatus" class="select" onchange="sessionStorage.setItem('ncrRegisterStatus',this.value);renderRoute()">
-            <option value="">Все статусы</option>
-            ${statuses.map((s) => `<option value="${esc(s.name)}"${st === s.name ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
-          </select>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="sessionStorage.setItem('ncrRegisterQ',document.getElementById('ncrRegisterQ').value.trim());renderRoute()">Найти</button>
+      <div class="card" style="padding:12px 14px;margin-bottom:12px">
+        <div class="toolbar" style="gap:10px;flex-wrap:wrap;align-items:flex-end">
+          <label class="field compact" style="flex:1 1 260px;min-width:200px">
+            <span>Поиск (номер, продукт, наименование NCR, текст, поставщик, решение…)</span>
+            <input id="ncrRegFilterQ" class="input" type="search" placeholder="Любой текст — несколько слов через пробел"
+              value="${esc(saved.q || "")}" oninput="filterNcrRegister()" />
+          </label>
+          <label class="field compact">
+            <span>Дата с</span>
+            <input id="ncrRegFilterDateFrom" class="input" type="date" value="${esc(saved.dateFrom || "")}" onchange="filterNcrRegister()" />
+          </label>
+          <label class="field compact">
+            <span>Дата по</span>
+            <input id="ncrRegFilterDateTo" class="input" type="date" value="${esc(saved.dateTo || "")}" onchange="filterNcrRegister()" />
+          </label>
+          <label class="field compact">
+            <span>Год (YY)</span>
+            <select id="ncrRegFilterYear" class="select" onchange="filterNcrRegister()">
+              <option value="">Все</option>
+              ${years.map((y) => `<option value="${esc(y)}"${saved.year === y ? " selected" : ""}>${esc(y)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field compact">
+            <span>Источник</span>
+            <select id="ncrRegFilterSource" class="select" onchange="filterNcrRegister()">
+              <option value="">Все</option>
+              <option value="system"${saved.source === "system" ? " selected" : ""}>Из системы</option>
+              <option value="internal"${saved.source === "internal" ? " selected" : ""}>Внутренние</option>
+              <option value="external"${saved.source === "external" ? " selected" : ""}>Внешние</option>
+              <option value="legacy"${saved.source === "legacy" ? " selected" : ""}>Журнал ОТК</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="clearNcrRegisterFilters()">Сбросить</button>
         </div>
+        <div id="ncrRegFilterStatuses" style="display:flex;flex-wrap:wrap;gap:10px 16px;margin-top:10px">
+          <span class="muted" style="width:100%;font-size:12px">Статусы регистра (можно несколько):</span>
+          ${statusChecks}
+        </div>
+        <div id="ncrRegFilterDispositions" style="display:flex;flex-wrap:wrap;gap:10px 16px;margin-top:8px">
+          <span class="muted" style="width:100%;font-size:12px">Решения (можно несколько):</span>
+          ${dispChecks}
+        </div>
+        <p id="ncrRegisterFilterCount" class="muted" style="margin:10px 0 0;font-size:13px"></p>
       </div>
-      <div class="card table-wrap ncr-register-wrap">
-        <table class="table ncr-register">
-          <thead><tr>
-            <th style="width:44px">№</th>
-            <th style="width:96px">Дата / Date</th>
-            <th style="width:118px">NCR</th>
-            <th style="width:150px">Продукт / Product</th>
-            <th style="width:190px">Деталь / Part No</th>
-            <th style="width:140px">Серийный номер</th>
-            <th style="min-width:260px">Несоответствие</th>
-            <th style="width:170px">Причина / Root Cause</th>
-            <th style="width:150px">Поставщик / Supplier</th>
-            <th style="width:110px">Решение</th>
-            <th style="width:120px">№ документа</th>
-            <th style="width:120px">Статус / Status</th>
-            <th style="width:140px">Комментарий</th>
-            ${data.can_edit_register ? `<th style="width:90px"></th>` : ""}
-          </tr></thead>
-          <tbody>
-            ${items.length ? items.map((r) => `
-              <tr>
-                <td>${r.row_no}</td>
-                <td style="white-space:nowrap">${r.date ? formatDate(r.date) : "—"}</td>
-                <td>${r.ncr_id
-                  ? `<a href="#ncr/${r.ncr_id}" onclick="event.preventDefault();navigate('#ncr/${r.ncr_id}')"><strong>${esc(r.display_number)}</strong></a>`
-                  : `<strong>${esc(r.display_number)}</strong><div class="muted" style="font-size:11px">журнал ОТК</div>`}</td>
-                <td>${esc(r.product_name || "—")}</td>
-                <td>${esc(r.part_name || "—")}</td>
-                <td>${esc(r.serial_number || "—")}</td>
-                <td>${ncrRegisterLongCell(r.nonconformity, 220)}</td>
-                <td>${ncrRegisterLongCell(r.root_cause, 120)}</td>
-                <td>${esc(r.supplier_name || "—")}</td>
-                <td>${r.disposition ? `<span class="pill">${esc(r.disposition)}</span>` : `<span class="muted">—</span>`}</td>
-                <td>${esc(r.doc_number || "—")}</td>
-                <td>${r.register_status ? `<span class="pill">${esc(r.register_status)}</span>` : `<span class="muted">—</span>`}</td>
-                <td>${ncrRegisterLongCell(r.comment, 120)}</td>
-                ${data.can_edit_register ? `<td><button type="button" class="btn btn-secondary btn-sm" onclick="openNcrRegisterEdit('${r.id}')">Изменить</button></td>` : ""}
-              </tr>`).join("") : `<tr><td colspan="${data.can_edit_register ? 14 : 13}" class="muted">Записей нет</td></tr>`}
-          </tbody>
-        </table>
-      </div>`;
+      <div id="ncrRegisterBody"></div>`;
+    paintNcrRegisterFiltered();
   } catch (e) {
     document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p>
       <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Назад</button></div>`;
@@ -7865,10 +9579,10 @@ function openNcrRegisterEdit(entryId) {
       ${linked ? `<p class="muted">Запись связана с карточкой <strong>${esc(row.display_number)}</strong>. Продукт, деталь, серийный номер, несоответствие, причину и решение ведёт карточка — они обновятся из неё автоматически.</p>` : ""}
       <label class="field"><span>Дата / Date</span>
         <input id="ncrRegDate" type="date" class="input" value="${esc((row.date || "").slice(0, 10))}" /></label>
-      <label class="field"><span>Продукт / Product</span>
+      <label class="field"><span>Продукт</span>
         <input id="ncrRegProduct" class="input" value="${esc(row.product_name || "")}" /></label>
-      <label class="field"><span>Деталь / Part No</span>
-        <input id="ncrRegPart" class="input" value="${esc(row.part_name || "")}" /></label>
+      <label class="field"><span>Наименование NCR</span>
+        <input id="ncrRegPart" class="input" value="${esc(row.ncr_title || row.part_name || "")}" /></label>
       <label class="field"><span>Серийный номер</span>
         <input id="ncrRegSerial" class="input" value="${esc(row.serial_number || "")}" /></label>
       <label class="field"><span>Несоответствие</span>
@@ -7892,8 +9606,6 @@ function openNcrRegisterEdit(entryId) {
           ${statuses.map((s) => `<option value="${esc(s.name)}"${row.register_status === s.name ? " selected" : ""}>${esc(s.name)} — ${esc(s.description)}</option>`).join("")}
         </select>
       </label>
-      <label class="field"><span>Комментарий</span>
-        <textarea id="ncrRegComment" class="textarea" rows="2">${esc(row.comment || "")}</textarea></label>
     </div>`,
     `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
      <button type="button" class="btn btn-primary" onclick="saveNcrRegisterEdit('${entryId}')">Сохранить</button>`
@@ -7915,7 +9627,6 @@ async function saveNcrRegisterEdit(entryId) {
         disposition: document.getElementById("ncrRegDisposition")?.value || "",
         doc_number: document.getElementById("ncrRegDoc")?.value.trim() || "",
         register_status: document.getElementById("ncrRegStatus")?.value || "",
-        comment: document.getElementById("ncrRegComment")?.value.trim() || "",
       }),
     });
     closeModal();
@@ -7935,14 +9646,413 @@ async function downloadNcrRegisterExcel() {
   }
 }
 
+function icRegisterCell(text, limit = 40) {
+  const value = (text || "").trim();
+  if (!value) return `<span class="muted">—</span>`;
+  const short = value.length > limit ? `${value.slice(0, limit)}…` : value;
+  return `<span style="font-size:12px" title="${esc(value)}">${esc(short)}</span>`;
+}
+
+function icRegisterTableHtml(items, canEdit) {
+  if (!items.length) {
+    return `<div class="card"><p class="muted">Нет записей по фильтру.</p></div>`;
+  }
+  return `<div class="table-wrap ncr-register-wrap"><table class="ncr-register ic-register">
+    <thead><tr>
+      <th class="ic-reg-num">#</th><th>Дата</th><th>Поставщик</th><th>Инвойс</th><th>Деталь</th><th>P/N</th>
+      <th>КД</th><th>Брак</th><th>NCR</th><th>Инвойс шт</th><th>Факт</th><th>Склад</th><th>Изол.</th>
+      <th>Проект</th><th>Инспектор</th><th>Статус</th><th>Лист передачи</th><th>Коммент.</th>
+      ${canEdit ? "<th></th>" : ""}
+    </tr></thead>
+    <tbody>${items.map((r) => {
+      const date = (r.date || "").slice(0, 10);
+      const dateRu = date ? date.split("-").reverse().join(".") : "—";
+      const sheet = r.incoming_check_id
+        ? `<a href="#ic/${esc(r.incoming_check_id)}">${esc(r.transfer_sheet_no || "→")}</a>`
+        : icRegisterCell(r.transfer_sheet_no, 18);
+      return `<tr>
+        <td class="ic-reg-num">${r.seq_no || r.row_no || ""}</td>
+        <td>${esc(dateRu)}</td>
+        <td>${icRegisterCell(r.supplier_name, 22)}</td>
+        <td>${icRegisterCell(r.invoice_no, 14)}</td>
+        <td>${icRegisterCell(r.part_name, 36)}</td>
+        <td>${icRegisterCell(r.part_number, 16)}</td>
+        <td>${icRegisterCell(r.drawing_spec, 18)}</td>
+        <td>${esc(r.reject_qty || "")}</td>
+        <td>${icRegisterCell(r.ncr_refs, 16)}</td>
+        <td>${esc(r.invoice_qty || "")}</td>
+        <td>${esc(r.actual_qty || "")}</td>
+        <td>${esc(r.transfer_qty || "")}</td>
+        <td>${esc(r.hold_qty || "")}</td>
+        <td>${icRegisterCell(r.project, 12)}</td>
+        <td>${icRegisterCell(r.inspector_name, 18)}</td>
+        <td>${icRegisterCell(r.register_status, 12)}</td>
+        <td>${sheet}</td>
+        <td>${icRegisterCell(r.comment, 28)}</td>
+        ${canEdit ? `<td><button type="button" class="btn btn-link btn-sm" onclick="openIcRegisterEdit('${esc(r.id)}')">Изменить</button></td>` : ""}
+      </tr>`;
+    }).join("")}</tbody></table></div>`;
+}
+
+function paintIcRegisterFiltered() {
+  const data = window._icRegister;
+  const host = document.getElementById("icRegisterBody");
+  const countEl = document.getElementById("icRegisterFilterCount");
+  if (!data || !host) return;
+  const all = data._allItems || data.items || [];
+  const q = (document.getElementById("icRegFilterQ")?.value || "").trim().toLowerCase();
+  const status = document.getElementById("icRegFilterStatus")?.value || "";
+  const source = document.getElementById("icRegFilterSource")?.value || "";
+  const filtered = all.filter((r) => {
+    if (status && (r.register_status || "").trim() !== status) return false;
+    if (source === "system" && !r.incoming_check_id) return false;
+    if (source === "legacy" && r.incoming_check_id) return false;
+    if (q) {
+      const blob = [
+        r.supplier_name, r.invoice_no, r.part_name, r.part_number, r.drawing_spec,
+        r.ncr_refs, r.project, r.inspector_name, r.register_status, r.transfer_sheet_no, r.comment,
+      ].join(" ").toLowerCase();
+      if (!q.split(/\s+/).every((t) => blob.includes(t))) return false;
+    }
+    return true;
+  });
+  if (countEl) countEl.innerHTML = `Показано <strong>${filtered.length}</strong> из ${all.length}.`;
+  host.innerHTML = icRegisterTableHtml(filtered, !!data.can_edit_register);
+}
+
+function filterIcRegister() {
+  paintIcRegisterFiltered();
+}
+
+function clearIcRegisterFilters() {
+  const q = document.getElementById("icRegFilterQ");
+  const st = document.getElementById("icRegFilterStatus");
+  const src = document.getElementById("icRegFilterSource");
+  if (q) q.value = "";
+  if (st) st.value = "";
+  if (src) src.value = "";
+  paintIcRegisterFiltered();
+}
+
+async function renderIcRegister() {
+  document.getElementById("pageTitle").textContent = "Регистр входного контроля";
+  if (currentUser && currentUser.can_ic_register == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+    } catch (_e) { /* ignore */ }
+  }
+  const isAdmin = ["admin", "management"].includes(currentUser?.role);
+  const canAccess = !!(currentUser?.can_ic_register || currentUser?.can_ic || currentUser?.is_otk || isAdmin);
+  if (!canAccess) {
+    document.getElementById("headerActions").innerHTML =
+      `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Регистры</button>`;
+    document.getElementById("pageContent").innerHTML = `<div class="card"><h3>Нет доступа</h3>
+      <p class="muted">Регистр входного контроля недоступен.</p>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Назад</button></div>`;
+    return;
+  }
+  const canCreate = !!(currentUser?.can_create_ic || isAdmin);
+  document.getElementById("headerActions").innerHTML = `
+    <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Регистры</button>
+    <button type="button" class="btn btn-secondary btn-sm" onclick="downloadIcRegisterExcel()">Скачать Excel</button>
+    ${canCreate ? `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#ic/new')">+ Входной контроль</button>` : ""}`;
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка регистра…</p></div>`;
+  try {
+    const data = await api("/api/ic/register");
+    data._allItems = data.items || [];
+    window._icRegister = data;
+    const statuses = [...new Set((data._allItems || []).map((r) => (r.register_status || "").trim()).filter(Boolean))].sort();
+    document.getElementById("pageContent").innerHTML = `
+      <div class="page-head">
+        <button type="button" class="btn btn-link" onclick="navigate('#registers')">← Регистры</button>
+        <h1 class="page-title">Регистр входного контроля</h1>
+        <p class="muted">Всего <strong>${data.total || 0}</strong> —
+          <strong>${data.in_system || 0}</strong> из системы и
+          <strong>${data.legacy || 0}</strong> из старого журнала ОТК.
+          ${data.can_edit_register ? "Строки правит ОТК." : "Редактирование — у ОТК."}</p>
+      </div>
+      <div class="card" style="padding:12px 14px;margin-bottom:12px">
+        <div class="toolbar" style="gap:10px;flex-wrap:wrap;align-items:flex-end">
+          <label class="field compact" style="flex:1 1 260px;min-width:200px">
+            <span>Поиск</span>
+            <input id="icRegFilterQ" class="input" type="search" placeholder="Поставщик, деталь, NCR, лист передачи…"
+              oninput="filterIcRegister()" />
+          </label>
+          <label class="field compact">
+            <span>Статус</span>
+            <select id="icRegFilterStatus" class="select" onchange="filterIcRegister()">
+              <option value="">Все</option>
+              ${statuses.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field compact">
+            <span>Источник</span>
+            <select id="icRegFilterSource" class="select" onchange="filterIcRegister()">
+              <option value="">Все</option>
+              <option value="system">Из системы</option>
+              <option value="legacy">Старый журнал</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="clearIcRegisterFilters()">Сбросить</button>
+        </div>
+        <p id="icRegisterFilterCount" class="muted" style="margin:10px 0 0;font-size:13px"></p>
+      </div>
+      <div id="icRegisterBody"></div>`;
+    paintIcRegisterFiltered();
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Назад</button></div>`;
+    toast(e.message, "error");
+  }
+}
+
+function openIcRegisterEdit(entryId) {
+  const data = window._icRegister;
+  const row = (data?.items || []).find((i) => i.id === entryId);
+  if (!row) return;
+  openModal(
+    `Регистр · ${row.transfer_sheet_no || row.part_name || "строка"}`,
+    `<div class="form-stack">
+      <label class="field"><span>Дата контроля</span>
+        <input id="icRegDate" type="date" class="input" value="${esc((row.date || "").slice(0, 10))}" /></label>
+      <label class="field"><span>Поставщик</span>
+        <input id="icRegSupplier" class="input" value="${esc(row.supplier_name || "")}" /></label>
+      <label class="field"><span>Инвойс / накладная</span>
+        <input id="icRegInvoice" class="input" value="${esc(row.invoice_no || "")}" /></label>
+      <label class="field"><span>Наименование</span>
+        <input id="icRegPartName" class="input" value="${esc(row.part_name || "")}" /></label>
+      <label class="field"><span>PART NUMBER</span>
+        <input id="icRegPartNo" class="input" value="${esc(row.part_number || "")}" /></label>
+      <label class="field"><span>№ КД / спецификации</span>
+        <input id="icRegDrawing" class="input" value="${esc(row.drawing_spec || "")}" /></label>
+      <div class="grid-2">
+        <label class="field"><span>Брак</span><input id="icRegReject" class="input" value="${esc(row.reject_qty || "")}" /></label>
+        <label class="field"><span>NCR / CON / REWORK</span><input id="icRegNcr" class="input" value="${esc(row.ncr_refs || "")}" /></label>
+      </div>
+      <div class="grid-2">
+        <label class="field"><span>Инвойс шт</span><input id="icRegInvQty" class="input" value="${esc(row.invoice_qty || "")}" /></label>
+        <label class="field"><span>Факт</span><input id="icRegActQty" class="input" value="${esc(row.actual_qty || "")}" /></label>
+        <label class="field"><span>На склад</span><input id="icRegTrQty" class="input" value="${esc(row.transfer_qty || "")}" /></label>
+        <label class="field"><span>Изолировано</span><input id="icRegHoldQty" class="input" value="${esc(row.hold_qty || "")}" /></label>
+      </div>
+      <label class="field"><span>Проект</span>
+        <input id="icRegProject" class="input" value="${esc(row.project || "")}" /></label>
+      <label class="field"><span>Инспектор</span>
+        <input id="icRegInspector" class="input" value="${esc(row.inspector_name || "")}" /></label>
+      <label class="field"><span>Статус</span>
+        <input id="icRegStatus" class="input" value="${esc(row.register_status || "")}" /></label>
+      <label class="field"><span>№ листа передачи</span>
+        <input id="icRegSheet" class="input" value="${esc(row.transfer_sheet_no || "")}" /></label>
+      <label class="field"><span>Комментарий</span>
+        <textarea id="icRegComment" class="textarea" rows="3">${esc(row.comment || "")}</textarea></label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" onclick="saveIcRegisterEdit('${entryId}')">Сохранить</button>`
+  );
+}
+
+async function saveIcRegisterEdit(entryId) {
+  try {
+    await api(`/api/ic/register/${entryId}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        entry_date: document.getElementById("icRegDate")?.value || "",
+        supplier_name: document.getElementById("icRegSupplier")?.value.trim() || "",
+        invoice_no: document.getElementById("icRegInvoice")?.value.trim() || "",
+        part_name: document.getElementById("icRegPartName")?.value.trim() || "",
+        part_number: document.getElementById("icRegPartNo")?.value.trim() || "",
+        drawing_spec: document.getElementById("icRegDrawing")?.value.trim() || "",
+        reject_qty: document.getElementById("icRegReject")?.value.trim() || "",
+        ncr_refs: document.getElementById("icRegNcr")?.value.trim() || "",
+        invoice_qty: document.getElementById("icRegInvQty")?.value.trim() || "",
+        actual_qty: document.getElementById("icRegActQty")?.value.trim() || "",
+        transfer_qty: document.getElementById("icRegTrQty")?.value.trim() || "",
+        hold_qty: document.getElementById("icRegHoldQty")?.value.trim() || "",
+        project: document.getElementById("icRegProject")?.value.trim() || "",
+        inspector_name: document.getElementById("icRegInspector")?.value.trim() || "",
+        register_status: document.getElementById("icRegStatus")?.value.trim() || "",
+        transfer_sheet_no: document.getElementById("icRegSheet")?.value.trim() || "",
+        comment: document.getElementById("icRegComment")?.value.trim() || "",
+      }),
+    });
+    closeModal();
+    toast("Строка регистра обновлена", "success");
+    renderIcRegister();
+  } catch (e) {
+    toast(e.message || "Не удалось сохранить", "error");
+  }
+}
+
+async function downloadIcRegisterExcel() {
+  try {
+    await downloadBlob("/api/ic/register.xlsx", "Register-Incoming-Check.xlsx");
+    toast("Excel регистра скачан", "success");
+  } catch (e) {
+    toast(e.message || "Не удалось скачать", "error");
+  }
+}
+
+function ppRegisterCell(text, limit = 36) {
+  const value = (text || "").trim();
+  if (!value) return `<span class="muted">—</span>`;
+  const short = value.length > limit ? `${value.slice(0, limit)}…` : value;
+  return `<span style="font-size:12px" title="${esc(value)}">${esc(short)}</span>`;
+}
+
+function ppRegisterTableHtml(items) {
+  if (!items.length) {
+    return `<div class="card"><p class="muted">Нет записей по фильтру.</p></div>`;
+  }
+  return `<div class="table-wrap ncr-register-wrap"><table class="ncr-register ic-register">
+    <thead><tr>
+      <th class="ic-reg-num">#</th><th>Номер</th><th>Дата</th><th>Изделие</th><th>P/N</th><th>Серийный №</th>
+      <th>WO</th><th>Чертёж</th><th>МК</th><th>Визуал</th><th>Промеж.</th><th>Финал</th>
+      <th>Заполнил</th><th>Статус</th>
+    </tr></thead>
+    <tbody>${items.map((r) => {
+      const date = (r.date || "").slice(0, 10);
+      const dateRu = date ? date.split("-").reverse().join(".") : "—";
+      return `<tr style="cursor:pointer" onclick="navigate('#pp/${esc(r.id)}')">
+        <td class="ic-reg-num">${r.row_no || ""}</td>
+        <td><a href="#pp/${esc(r.id)}" onclick="event.stopPropagation()">${esc(r.number || "—")}</a></td>
+        <td>${esc(dateRu)}</td>
+        <td>${ppRegisterCell(r.product_name, 28)}</td>
+        <td>${ppRegisterCell(r.part_number, 14)}</td>
+        <td>${ppRegisterCell(r.serial_number, 14)}</td>
+        <td>${ppRegisterCell(r.work_order, 12)}</td>
+        <td>${ppRegisterCell([r.drawing_no, r.drawing_rev].filter(Boolean).join(" Rev."), 16)}</td>
+        <td>${esc(r.mk_status || "—")}</td>
+        <td>${esc(r.visual_status || "—")}</td>
+        <td>${esc(r.inprocess_status || "—")}</td>
+        <td>${esc(r.final_status || "—")}</td>
+        <td>${ppRegisterCell(r.inspector_name, 16)}</td>
+        <td>${ppStatusBadge(r.status)}</td>
+      </tr>`;
+    }).join("")}</tbody></table></div>`;
+}
+
+function paintPpRegisterFiltered() {
+  const data = window._ppRegister;
+  const host = document.getElementById("ppRegisterBody");
+  const countEl = document.getElementById("ppRegisterFilterCount");
+  if (!data || !host) return;
+  const all = data._allItems || data.items || [];
+  const q = (document.getElementById("ppRegFilterQ")?.value || "").trim().toLowerCase();
+  const status = document.getElementById("ppRegFilterStatus")?.value || "";
+  const filtered = all.filter((r) => {
+    if (status && r.status !== status) return false;
+    if (q) {
+      const blob = [
+        r.number, r.product_name, r.part_number, r.serial_number,
+        r.work_order, r.drawing_no, r.inspector_name, r.status_label,
+      ].join(" ").toLowerCase();
+      if (!q.split(/\s+/).every((t) => blob.includes(t))) return false;
+    }
+    return true;
+  });
+  if (countEl) countEl.innerHTML = `Показано <strong>${filtered.length}</strong> из ${all.length}.`;
+  host.innerHTML = ppRegisterTableHtml(filtered);
+}
+
+function filterPpRegister() {
+  paintPpRegisterFiltered();
+}
+
+function clearPpRegisterFilters() {
+  const q = document.getElementById("ppRegFilterQ");
+  const st = document.getElementById("ppRegFilterStatus");
+  if (q) q.value = "";
+  if (st) st.value = "";
+  paintPpRegisterFiltered();
+}
+
+async function renderPpRegister() {
+  document.getElementById("pageTitle").textContent = "Регистр паспортов изделий";
+  if (currentUser && currentUser.can_pp_register == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+    } catch (_e) { /* ignore */ }
+  }
+  const isAdmin = ["admin", "management"].includes(currentUser?.role);
+  const canAccess = !!(currentUser?.can_pp_register || currentUser?.can_pp || currentUser?.is_otk || isAdmin);
+  if (!canAccess) {
+    document.getElementById("headerActions").innerHTML =
+      `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Регистры</button>`;
+    document.getElementById("pageContent").innerHTML = `<div class="card"><h3>Нет доступа</h3>
+      <p class="muted">Регистр паспортов доступен ОТК, руководству и админу.</p>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Назад</button></div>`;
+    return;
+  }
+  const canCreate = !!(currentUser?.can_create_pp || isAdmin);
+  document.getElementById("headerActions").innerHTML = `
+    <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Регистры</button>
+    <button type="button" class="btn btn-secondary btn-sm" onclick="downloadPpRegisterExcel()">Скачать Excel</button>
+    ${canCreate ? `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#pp/new')">+ Паспорт</button>` : ""}`;
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка регистра…</p></div>`;
+  try {
+    const data = await api("/api/pp/register");
+    data._allItems = data.items || [];
+    window._ppRegister = data;
+    document.getElementById("pageContent").innerHTML = `
+      <div class="page-head">
+        <button type="button" class="btn btn-link" onclick="navigate('#registers')">← Регистры</button>
+        <h1 class="page-title">Регистр паспортов изделий</h1>
+        <p class="muted">Всего <strong>${data.total || 0}</strong> —
+          подписано <strong>${data.signed || 0}</strong>, черновиков <strong>${data.draft || 0}</strong>.</p>
+      </div>
+      <div class="card" style="padding:12px 14px;margin-bottom:12px">
+        <div class="toolbar" style="gap:10px;flex-wrap:wrap;align-items:flex-end">
+          <label class="field compact" style="flex:1 1 260px;min-width:200px">
+            <span>Поиск</span>
+            <input id="ppRegFilterQ" class="input" type="search" placeholder="Номер, изделие, серийник, чертёж…"
+              oninput="filterPpRegister()" />
+          </label>
+          <label class="field compact">
+            <span>Статус</span>
+            <select id="ppRegFilterStatus" class="select" onchange="filterPpRegister()">
+              <option value="">Все</option>
+              <option value="signed">Подписан</option>
+              <option value="draft">Черновик</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="clearPpRegisterFilters()">Сбросить</button>
+        </div>
+        <p id="ppRegisterFilterCount" class="muted" style="margin:10px 0 0;font-size:13px"></p>
+      </div>
+      <div id="ppRegisterBody"></div>`;
+    paintPpRegisterFiltered();
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Назад</button></div>`;
+    toast(e.message, "error");
+  }
+}
+
+async function downloadPpRegisterExcel() {
+  try {
+    await downloadBlob("/api/pp/register.xlsx", "Register-Product-Passports.xlsx");
+    toast("Excel регистра скачан", "success");
+  } catch (e) {
+    toast(e.message || "Не удалось скачать", "error");
+  }
+}
+
 async function renderTechProjectsRegister() {
   document.getElementById("pageTitle").textContent = "Проекты";
+  if (currentUser && currentUser.can_rw_register == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+    } catch (_e) { /* ignore */ }
+  }
   const isAdmin = ["admin", "management"].includes(currentUser?.role);
   if (!(currentUser?.can_rw_register || currentUser?.can_create_rw || currentUser?.is_otk || isAdmin)) {
     document.getElementById("headerActions").innerHTML =
       `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Регистры</button>`;
     document.getElementById("pageContent").innerHTML = `<div class="card"><h3>Нет доступа</h3>
-      <p class="muted">Список проектов доступен технологам и сотрудникам ОТК.</p>
+      <p class="muted">Список проектов виден технологам, ОТК и админу.</p>
       <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#registers')">← Назад</button></div>`;
     return;
   }
@@ -7958,7 +10068,7 @@ async function renderTechProjectsRegister() {
       <div class="page-head">
         <button type="button" class="btn btn-link" onclick="navigate('#registers')">← Регистры</button>
         <h1 class="page-title">Проекты технологов</h1>
-        <p class="muted">Простые названия. Выбираются в Rework, ПЗ и DR вместо Cost Code из закупа.</p>
+        <p class="muted">${(items || []).length} проектов. Полный список виден технологам, ОТК и админу. Выбираются в Rework, ПЗ и DR.</p>
       </div>
       <div class="card table-wrap">
         <table class="table">
@@ -9005,7 +11115,7 @@ function prApprovalPanelHtml(doc, managers, buyers) {
             : `<p class="muted">По кнопке «Согласовать» в Excel подставится ваша фамилия и инициалы.</p>`}
         ${canEditQty ? prQuantityEditorHtml(doc, { allowRemove: isTechDir }) : ""}
         ${needsFile ? `<label class="field"><span>${esc(fileHint)}</span>
-          <input type="file" id="approvalAttachFile" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.xlsx,application/pdf,image/*" class="input" />
+          <input type="file" id="approvalAttachFile" multiple accept="${DOC_UPLOAD_ACCEPT}" class="input" />
         </label>
         <div class="toolbar" style="margin-top:8px">
           <button type="button" class="btn btn-secondary btn-sm" onclick="uploadApprovalAttachment('${myTask.id}')">Загрузить файл</button>
@@ -9106,7 +11216,7 @@ function prPaymentCardHtml(p, opts) {
   const lines = (p.lines || []).map(l => `<li>${esc(l.item_name)} — ${esc(l.quantity || "")} ${esc(l.unit || "")}${l.procurement_comment ? ` <span class="muted">(${esc(l.procurement_comment)})</span>` : ""}</li>`).join("");
   const receiptAction = p.can_attach_receipt ? `
     <div class="toolbar" style="margin-top:8px;gap:8px;align-items:center;flex-wrap:wrap">
-      <input type="file" id="receiptFile-${p.id}" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.xlsx,application/pdf,image/*" class="input" style="max-width:280px" />
+      <input type="file" id="receiptFile-${p.id}" multiple accept="${DOC_UPLOAD_ACCEPT}" class="input" style="max-width:280px" />
       <button type="button" class="btn btn-primary btn-sm" onclick="attachPaymentReceipt('${p.id}')">Прикрепить скан оплаты</button>
       <span class="muted" style="font-size:12px">Можно несколько файлов</span>
     </div>` : "";
@@ -9270,7 +11380,7 @@ function prKpPhaseHtml(data) {
             <label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0">
               Добавить файлы
               <input id="kpOfferFiles" type="file" multiple hidden
-                accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.xlsx,application/pdf,image/*"
+                accept="${DOC_UPLOAD_ACCEPT}"
                 onchange="onKpFilesSelected(this)" />
             </label>
             <button type="button" class="btn btn-link btn-sm" id="kpFilesClearBtn" hidden onclick="clearKpPendingFiles()">Очистить</button>
@@ -9872,10 +11982,10 @@ function openCreatePaymentModal(prId) {
       <select id="payPartner" class="select">${partnerSelectOptions("")}</select>
     </label>
     <label class="field"><span>Файл оплаты от бухгалтерии (обязательно)</span>
-      <input type="file" id="payFile" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.xlsx,application/pdf,image/*" class="input" />
+      <input type="file" id="payFile" multiple accept="${DOC_UPLOAD_ACCEPT}" class="input" />
     </label>
     <label class="field" style="margin-top:8px"><span>Договор (опционально)</span>
-      <input type="file" id="payContract" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.xlsx,application/pdf,image/*" class="input" />
+      <input type="file" id="payContract" multiple accept="${DOC_UPLOAD_ACCEPT}" class="input" />
     </label>
     <label class="field" style="margin-top:8px"><span>Комментарий (опционально)</span>
       <input id="payComment" class="input" placeholder="Комментарий" maxlength="2000" />
@@ -9956,6 +12066,140 @@ async function renderAccountingPayments() {
   }
 }
 
+const NCR_STATUS_FILTERS = [
+  { value: "tech_work", label: "Открыт (в работе)", statuses: ["tech_assign", "tech_work"] },
+  { value: "otk_close", label: "Согласование / закрытие", statuses: ["otk_close"] },
+  { value: "closed", label: "Закрыт", statuses: ["closed"] },
+  { value: "external", label: "Внешний", statuses: ["external"] },
+];
+
+const NCR_STAGE_FILTERS = [
+  { value: "ncr_tech", label: "Колонка: Открытые" },
+  { value: "ncr_close", label: "Колонка: Согласование" },
+  { value: "ncr_closed", label: "Колонка: Закрытые" },
+];
+
+function ncrBoardFiltersFromSession() {
+  try {
+    return JSON.parse(sessionStorage.getItem("ncrBoardFilters") || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+
+function saveNcrBoardFilters(f) {
+  sessionStorage.setItem("ncrBoardFilters", JSON.stringify(f || {}));
+}
+
+function readNcrBoardFilters() {
+  const statuses = [...document.querySelectorAll("#ncrFilterStatuses input[type=checkbox]:checked")]
+    .map((el) => el.value)
+    .filter(Boolean);
+  const stages = [...document.querySelectorAll("#ncrFilterStages input[type=checkbox]:checked")]
+    .map((el) => el.value)
+    .filter(Boolean);
+  return {
+    q: (document.getElementById("ncrFilterQ")?.value || "").trim(),
+    dateFrom: document.getElementById("ncrFilterDateFrom")?.value || "",
+    dateTo: document.getElementById("ncrFilterDateTo")?.value || "",
+    dateField: document.getElementById("ncrFilterDateField")?.value || "created_at",
+    statuses,
+    stages,
+    detection: document.getElementById("ncrFilterDetection")?.value || "",
+    pendingOnly: !!document.getElementById("ncrFilterPending")?.checked,
+  };
+}
+
+function ncrSearchBlob(r) {
+  return [
+    r.number, r.display_number, r.title, r.product_name, r.project_name,
+    r.part_number, r.serial_number, r.description, r.detection_stage,
+    r.initiator_name, r.closer_name, r.tech_assignee_name,
+    r.my_pending_step, r.current_stage, r.phase_label, r.status_label, r.status,
+    r.risk?.label, r.risk?.reason,
+  ].filter(Boolean).join(" ").toLowerCase();
+}
+
+function ncrRowDate(r, field) {
+  const raw = field === "closed_at" ? r.closed_at
+    : field === "updated_at" ? r.updated_at
+    : r.created_at;
+  return (raw || "").slice(0, 10);
+}
+
+function ncrMatchesFilters(r, f) {
+  const date = ncrRowDate(r, f.dateField || "created_at");
+  if (f.dateFrom && (!date || date < f.dateFrom)) return false;
+  if (f.dateTo && (!date || date > f.dateTo)) return false;
+  if (f.pendingOnly && !r.my_pending) return false;
+  if (f.detection && (r.detection_stage || "") !== f.detection) return false;
+
+  if ((f.statuses || []).length) {
+    const allowed = new Set();
+    for (const key of f.statuses) {
+      const opt = NCR_STATUS_FILTERS.find((s) => s.value === key);
+      if (opt) opt.statuses.forEach((st) => allowed.add(st));
+      else allowed.add(key);
+    }
+    if (!allowed.has(r.status)) return false;
+  }
+
+  if ((f.stages || []).length) {
+    const stage = itemStageGroup(r);
+    if (!f.stages.includes(stage)) return false;
+  }
+
+  const q = (f.q || "").toLowerCase().trim();
+  if (!q) return true;
+  const blob = ncrSearchBlob(r);
+  return q.split(/\s+/).filter(Boolean).every((tok) => blob.includes(tok));
+}
+
+function paintNcrBoardFiltered() {
+  const all = window._ncrBoardItems || [];
+  const canCreate = canCreateNcrClient();
+  const f = readNcrBoardFilters();
+  saveNcrBoardFilters(f);
+  const filtered = all.filter((r) => ncrMatchesFilters(r, f));
+  const host = document.getElementById("ncrBoardBody");
+  if (!host) return;
+  if (!all.length) {
+    host.innerHTML = `<div class="empty-state card"><p>Пока нет NCR</p>
+      ${canCreate ? `<button type="button" class="btn btn-primary" onclick="navigate('#ncr/new')">Создать первый</button>` : ""}</div>`;
+    return;
+  }
+  host.innerHTML = `
+    <p class="muted" style="margin:0 0 10px">Показано <strong>${filtered.length}</strong> из ${all.length}.
+      Фильтры комбинируются: поиск + даты + статусы + колонки + стадия выявления.
+      Открытые — у технологов, пока кто-то не отправит на согласование.</p>
+    ${filtered.length
+      ? stageKanbanHtml(filtered, NCR_KANBAN_COLS, ncrInboxCard)
+      : `<div class="empty-state card"><p class="muted">Нет NCR по текущим фильтрам.</p></div>`}`;
+}
+
+function filterNcrBoard() {
+  paintNcrBoardFiltered();
+}
+
+function clearNcrBoardFilters() {
+  const q = document.getElementById("ncrFilterQ");
+  const df = document.getElementById("ncrFilterDateFrom");
+  const dt = document.getElementById("ncrFilterDateTo");
+  const dfield = document.getElementById("ncrFilterDateField");
+  const det = document.getElementById("ncrFilterDetection");
+  const pend = document.getElementById("ncrFilterPending");
+  if (q) q.value = "";
+  if (df) df.value = "";
+  if (dt) dt.value = "";
+  if (dfield) dfield.value = "created_at";
+  if (det) det.value = "";
+  if (pend) pend.checked = false;
+  document.querySelectorAll("#ncrFilterStatuses input[type=checkbox], #ncrFilterStages input[type=checkbox]")
+    .forEach((el) => { el.checked = false; });
+  saveNcrBoardFilters({});
+  paintNcrBoardFiltered();
+}
+
 async function renderNcrBoard() {
   document.getElementById("pageTitle").textContent = "NCR";
   const canCreate = canCreateNcrClient();
@@ -9972,12 +12216,72 @@ async function renderNcrBoard() {
       } catch { /* ignore */ }
     }
     const rows = await api("/api/ncr");
+    window._ncrBoardItems = Array.isArray(rows) ? rows : (rows.items || []);
+    const saved = ncrBoardFiltersFromSession();
+    const statusChecks = NCR_STATUS_FILTERS.map((s) => {
+      const on = Array.isArray(saved.statuses) && saved.statuses.includes(s.value);
+      return `<label class="ncr-filter-check"><input type="checkbox" value="${esc(s.value)}"${on ? " checked" : ""} onchange="filterNcrBoard()" /> ${esc(s.label)}</label>`;
+    }).join("");
+    const stageChecks = NCR_STAGE_FILTERS.map((s) => {
+      const on = Array.isArray(saved.stages) && saved.stages.includes(s.value);
+      return `<label class="ncr-filter-check"><input type="checkbox" value="${esc(s.value)}"${on ? " checked" : ""} onchange="filterNcrBoard()" /> ${esc(s.label)}</label>`;
+    }).join("");
+    const detectionOpts = [
+      "Визуальный контроль / Visual Inspection",
+      "Входной контроль / Incoming inspection",
+      "Производство / Production",
+      "Испытания / Testing",
+      "Склад / Warehouse",
+      "Другое / Other",
+    ].map((s) => `<option value="${esc(s)}"${saved.detection === s ? " selected" : ""}>${esc(s)}</option>`).join("");
     document.getElementById("pageContent").innerHTML = `
-      <p class="muted" style="margin:0 0 12px">Канбан протоколов о несоответствии: открытие → технологи → согласование/закрытие → закрытые.</p>
-      ${rows.length
-        ? stageKanbanHtml(rows, NCR_KANBAN_COLS, ncrInboxCard)
-        : `<div class="empty-state"><p>Пока нет NCR</p>
-           ${canCreate ? `<button type="button" class="btn btn-primary" onclick="navigate('#ncr/new')">Создать первый</button>` : ""}</div>`}`;
+      <div class="card" style="padding:12px 14px;margin-bottom:12px">
+        <div class="toolbar" style="gap:10px;flex-wrap:wrap;align-items:flex-end">
+          <label class="field compact" style="flex:1 1 260px;min-width:200px">
+            <span>Поиск (номер, изделие, проект, PN, серийник, текст, люди…)</span>
+            <input id="ncrFilterQ" class="input" type="search" placeholder="Любой текст — несколько слов через пробел"
+              value="${esc(saved.q || "")}" oninput="filterNcrBoard()" />
+          </label>
+          <label class="field compact">
+            <span>Дата по полю</span>
+            <select id="ncrFilterDateField" class="select" onchange="filterNcrBoard()">
+              <option value="created_at"${(saved.dateField || "created_at") === "created_at" ? " selected" : ""}>Создан</option>
+              <option value="updated_at"${saved.dateField === "updated_at" ? " selected" : ""}>Обновлён</option>
+              <option value="closed_at"${saved.dateField === "closed_at" ? " selected" : ""}>Закрыт</option>
+            </select>
+          </label>
+          <label class="field compact">
+            <span>Дата с</span>
+            <input id="ncrFilterDateFrom" class="input" type="date" value="${esc(saved.dateFrom || "")}" onchange="filterNcrBoard()" />
+          </label>
+          <label class="field compact">
+            <span>Дата по</span>
+            <input id="ncrFilterDateTo" class="input" type="date" value="${esc(saved.dateTo || "")}" onchange="filterNcrBoard()" />
+          </label>
+          <label class="field compact" style="min-width:220px">
+            <span>Стадия выявления</span>
+            <select id="ncrFilterDetection" class="select" onchange="filterNcrBoard()">
+              <option value="">Все</option>
+              ${detectionOpts}
+            </select>
+          </label>
+          <label class="ncr-filter-check" style="align-self:center;margin-top:18px">
+            <input type="checkbox" id="ncrFilterPending"${saved.pendingOnly ? " checked" : ""} onchange="filterNcrBoard()" />
+            Только «ждёт вас»
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="clearNcrBoardFilters()">Сбросить</button>
+        </div>
+        <div id="ncrFilterStatuses" style="display:flex;flex-wrap:wrap;gap:10px 16px;margin-top:10px">
+          <span class="muted" style="width:100%;font-size:12px">Статусы (можно несколько):</span>
+          ${statusChecks}
+        </div>
+        <div id="ncrFilterStages" style="display:flex;flex-wrap:wrap;gap:10px 16px;margin-top:8px">
+          <span class="muted" style="width:100%;font-size:12px">Колонки канбана (можно несколько):</span>
+          ${stageChecks}
+        </div>
+      </div>
+      <div id="ncrBoardBody"></div>`;
+    paintNcrBoardFiltered();
   } catch (e) {
     document.getElementById("pageContent").innerHTML =
       `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
@@ -10019,7 +12323,7 @@ async function renderNcrEditor(ncrId) {
         <button type="button" class="btn btn-secondary" onclick="navigate('#inbox')">← Назад</button></div>`;
       return;
     }
-    if (isNew) return renderNcrCreateForm(meta);
+    if (isNew) return renderNcrCreateKindChoice(meta);
     return renderNcrDetail(doc, meta);
   } catch (e) {
     document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
@@ -10027,7 +12331,31 @@ async function renderNcrEditor(ncrId) {
   }
 }
 
-function renderNcrCreateForm(meta) {
+function renderNcrCreateKindChoice(meta) {
+  document.getElementById("headerActions").innerHTML =
+    `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#inbox')">Отмена</button>`;
+  document.getElementById("pageContent").innerHTML = `
+    <div class="card" style="padding:24px;max-width:640px">
+      <h3 class="card-title" style="margin-top:0">Какой NCR создаём?</h3>
+      <p class="muted" style="margin:0 0 18px">Оба типа идут по одному маршруту: ОТК → технологи → закрытие. Тип «внешний» — метка источника (поставщик) в регистре.</p>
+      <div style="display:grid;gap:12px">
+        <button type="button" class="btn btn-primary" style="justify-content:flex-start;padding:14px 16px;text-align:left"
+          onclick="renderNcrCreateForm(window._ncrCreateMeta, 'internal')">
+          <strong>Внутренний NCR</strong>
+          <span class="muted" style="display:block;font-weight:400;margin-top:4px;font-size:13px">Обязательные поля, отправка технологам</span>
+        </button>
+        <button type="button" class="btn btn-secondary" style="justify-content:flex-start;padding:14px 16px;text-align:left"
+          onclick="renderNcrCreateForm(window._ncrCreateMeta, 'external')">
+          <strong>Внешний NCR</strong>
+          <span class="muted" style="display:block;font-weight:400;margin-top:4px;font-size:13px">Тот же маршрут + поле поставщика; в регистре помечается как внешний</span>
+        </button>
+      </div>
+    </div>`;
+  window._ncrCreateMeta = meta;
+}
+
+function renderNcrCreateForm(meta, ncrKind = "internal") {
+  const isExternal = ncrKind === "external";
   const yy = meta.year_yy || String(new Date().getFullYear()).slice(-2);
   const nextSuffix = meta.next_number_suffix || "";
   const me = currentUser || {};
@@ -10036,18 +12364,22 @@ function renderNcrCreateForm(meta) {
     `<option value="${u.id}"${u.id === me.id ? " selected" : ""}>${esc(u.short_name || u.display_name)}</option>`
   ).join("");
   document.getElementById("headerActions").innerHTML =
-    `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#inbox')">Отмена</button>
-     <button type="button" class="btn btn-primary btn-sm" onclick="submitNcrCreate()">Отправить технологам</button>`;
+    `<button type="button" class="btn btn-secondary btn-sm" onclick="renderNcrCreateKindChoice(window._ncrCreateMeta || {})">← Тип NCR</button>
+     <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#inbox')">Отмена</button>
+     <button type="button" class="btn btn-primary btn-sm" onclick="submitNcrCreate('${isExternal ? "external" : "internal"}')">
+       Отправить технологам</button>`;
   document.getElementById("pageContent").innerHTML = `
     <div class="card form-stack" id="ncrCreateForm" style="padding:16px;max-width:920px">
-      <h3 class="card-title">Регистрация</h3>
+      <input type="hidden" class="ncr-field" data-ncr="ncr_kind" value="${isExternal ? "external" : "internal"}" />
+      <h3 class="card-title">${isExternal ? "Внешний NCR — регистрация" : "Внутренний NCR — регистрация"}</h3>
+      ${isExternal ? `<p class="muted" style="margin-top:0">Тот же маршрут, что и у внутреннего: после создания карточка уходит технологам (раздел 5), затем на закрытие ОТК.</p>` : ""}
       <div class="grid-2">
         <label class="field"><span>Наименование проекта</span>
           <input class="input ncr-field" data-ncr="project_name" required maxlength="256" /></label>
         <label class="field"><span>Номер NCR</span>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
             <span class="muted">WT-NCR-${esc(yy)}-</span>
-            <input class="input ncr-field" data-ncr="number_suffix" value="${esc(nextSuffix)}" placeholder="${esc(nextSuffix || "0001")}" required maxlength="32" style="max-width:140px" />
+            <input class="input ncr-field" data-ncr="number_suffix" value="${esc(nextSuffix)}" placeholder="${esc(nextSuffix || "0001")}" maxlength="32" style="max-width:140px" />
             ${meta.next_display_number ? `<span class="muted" style="font-size:12px">следующий из регистра</span>` : ""}
           </div>
         </label>
@@ -10057,6 +12389,8 @@ function renderNcrCreateForm(meta) {
           <input class="input ncr-field" data-ncr="part_number" required maxlength="256" /></label>
         <label class="field"><span>Серийный номер</span>
           <input class="input ncr-field" data-ncr="serial_number" maxlength="256" /></label>
+        ${isExternal ? `<label class="field"><span>Поставщик / Supplier</span>
+          <input class="input ncr-field" data-ncr="supplier_name" maxlength="256" /></label>` : ""}
         <label class="field"><span>Инициатор</span>
           <input class="input" value="${esc(me.display_name || "")}" disabled /></label>
         <label class="field"><span>Дата</span>
@@ -10106,10 +12440,44 @@ function renderNcrCreateForm(meta) {
   bindAutosizeFields(document.getElementById("pageContent"));
 }
 
-async function submitNcrCreate() {
+function ncrExternalExtraSections(doc) {
+  const d = doc || {};
+  return `
+      <h3 class="card-title" style="margin-top:18px">5. Рассмотрение</h3>
+      <label class="field"><span>5.1 Анализ источника причин</span>
+        <textarea class="input ncr-field" data-ncr="root_cause_analysis" rows="4">${esc(d.root_cause_analysis || "")}</textarea></label>
+      <label class="field"><span>5.2 Требуемые корректирующие действия</span>
+        <textarea class="input ncr-field" data-ncr="corrective_requirements" rows="3">${esc(d.corrective_requirements || "")}</textarea></label>
+      <h4 style="margin:12px 0 6px">5.3 Решение / Disposition</h4>
+      <div class="grid-2">
+        ${ncrYnField("disp_concession", "Разрешение на отступление", d.disp_concession)}
+        <label class="field"><span>№ документа</span>
+          <input class="input ncr-field" data-ncr="disp_concession_doc" value="${esc(d.disp_concession_doc || "")}" maxlength="128" /></label>
+        ${ncrYnField("disp_rework", "Доработка", d.disp_rework)}
+        <label class="field"><span>№ документа</span>
+          <input class="input ncr-field" data-ncr="disp_rework_doc" value="${esc(d.disp_rework_doc || "")}" maxlength="128" /></label>
+        ${ncrYnField("disp_scrap", "Утилизация", d.disp_scrap)}
+        <label class="field"><span>№ документа</span>
+          <input class="input ncr-field" data-ncr="disp_scrap_doc" value="${esc(d.disp_scrap_doc || "")}" maxlength="128" /></label>
+        ${ncrYnField("disp_mfg", "Запрос на производство", d.disp_mfg)}
+        <label class="field"><span>№ документа</span>
+          <input class="input ncr-field" data-ncr="disp_mfg_doc" value="${esc(d.disp_mfg_doc || "")}" maxlength="128" /></label>
+        ${ncrYnField("disp_ecp", "Инженерное изменение", d.disp_ecp)}
+        <label class="field"><span>№ документа</span>
+          <input class="input ncr-field" data-ncr="disp_ecp_doc" value="${esc(d.disp_ecp_doc || "")}" maxlength="128" /></label>
+      </div>
+      <h3 class="card-title" style="margin-top:18px">6. Закрытие</h3>
+      <div class="grid-2">
+        ${ncrYnField("actions_completed", "Запрошенные действия завершены / внедрены?", d.actions_completed)}
+        ${ncrYnField("register_updated", "Регистр обновлен?", d.register_updated)}
+      </div>`;
+}
+
+async function submitNcrCreate(ncrKind = "internal") {
   const root = document.getElementById("ncrCreateForm");
   if (!root) return;
   const body = ncrCollectFields(root);
+  body.ncr_kind = ncrKind === "external" ? "external" : "internal";
   const fd = new FormData();
   fd.append("payload", JSON.stringify(body));
   const files = document.getElementById("ncrIllustration")?.files;
@@ -10118,7 +12486,7 @@ async function submitNcrCreate() {
   }
   try {
     const saved = await api("/api/ncr", { method: "POST", body: fd });
-    toast("NCR отправлен начальнику технологов", "success");
+    toast(ncrKind === "external" ? "Внешний NCR отправлен технологам" : "NCR отправлен технологам", "success");
     navigate(`#ncr/${saved.id}`);
   } catch (e) {
     toast(e.message, "error");
@@ -10152,6 +12520,10 @@ async function deleteNcrAttachment(ncrId, attId) {
 
 function renderNcrDetail(doc, meta) {
   window._pageAiData = { kind: "ncr", ncr: doc, meta: { can_create: meta?.can_create, detection_stages: meta?.detection_stages } };
+  // Legacy soft-карточки (status=external) — старый редактор ОТК; новые внешние идут как внутренние.
+  if (doc.ncr_kind === "external" && doc.status === "external") {
+    return renderNcrExternalDetail(doc, meta);
+  }
   const editHeaderBtns = doc.can_edit_initiator
     ? `<button type="button" class="btn btn-secondary btn-sm" onclick="saveNcrInitiatorEdit('${doc.id}')">Сохранить</button>
        <button type="button" class="btn btn-primary btn-sm" onclick="saveNcrInitiatorEdit('${doc.id}', { resubmit: true })">Отправить технологам заново</button>`
@@ -10179,9 +12551,11 @@ function renderNcrDetail(doc, meta) {
   }
 
     if (doc.can_tech_edit) {
+    const sent = !!doc.tech_submitted_at;
     actions += `<div class="card form-stack" id="ncrTechForm" style="padding:16px;margin-top:12px">
-      <h3 class="card-title">5. Рассмотрение / работа технолога</h3>
-      <p class="muted">Ответственный: ${esc(doc.tech_assignee?.display_name || "—")} · назначен: ${formatDocDate(doc.tech_assigned_at)} · подпись: ${sigMarkHtml(doc.tech_assignee?.short_name || "", !!(doc.tech_submitted_at || ["otk_close", "closed"].includes(doc.status)))}${doc.tech_submitted_at ? ` · сдан: ${formatDocDate(doc.tech_submitted_at)}` : ""}</p>
+      <h3 class="card-title">5. Рассмотрение / работа технологов</h3>
+      <p class="muted">Заполнять может любой технолог. Каждая правка сохраняется сама. Подпись в бланке будет у того, кто нажмёт «Отправить на согласование».</p>
+      <p id="ncrTechSaveState" class="muted" style="margin-top:0">${sent ? `Уже отправлял: ${esc(doc.tech_assignee?.display_name || "—")}` : "Ещё не отправлено на согласование."}</p>
       <p class="muted">ПЗ и Rework могут идти параллельно — NCR не ждёт их закрытия. Ссылка на документ и № подставятся как сейчас.</p>
       <label class="field"><span>5.1 Анализ источника причин</span>
         <textarea class="input ncr-field" data-ncr="root_cause_analysis" rows="4">${esc(doc.root_cause_analysis || "")}</textarea></label>
@@ -10194,10 +12568,11 @@ function renderNcrDetail(doc, meta) {
         <button type="button" class="btn btn-primary" onclick="saveNcrTech('${doc.id}', true)">Отправить на согласование</button>
       </div>
     </div>`;
-  } else if (["tech_work", "otk_close", "closed"].includes(doc.status)) {
+  } else if (["tech_work", "tech_assign", "otk_close", "closed"].includes(doc.status)) {
+    const sent = !!doc.tech_submitted_at;
     actions += `<div class="card form-stack" style="padding:16px;margin-top:12px">
       <h3 class="card-title">5. Технологи</h3>
-      <p><strong>Ответственный:</strong> ${esc(doc.tech_assignee?.display_name || "—")} · ${formatDocDate(doc.tech_assigned_at)}${doc.tech_submitted_at ? ` · сдан: ${formatDocDate(doc.tech_submitted_at)}` : ""}</p>
+      <p><strong>${sent ? "Отправил и подписал" : "Ответственный"}:</strong> ${esc(sent ? (doc.tech_assignee?.display_name || "—") : "ещё не отправлено")} · подпись: ${sigMarkHtml(doc.tech_assignee?.short_name || "", sent)}${doc.tech_submitted_at ? ` · ${formatDocDate(doc.tech_submitted_at)}` : ""}</p>
       <p><strong>5.1</strong><br>${esc(doc.root_cause_analysis || "—")}</p>
       <p><strong>5.2</strong><br>${esc(doc.corrective_requirements || "—")}</p>
       ${ncrDispositionBlock(doc, true)}
@@ -10227,7 +12602,7 @@ function renderNcrDetail(doc, meta) {
         <div class="card" style="padding:16px">
           <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between">
             <div>
-              <div class="muted">NCR</div>
+              <div class="muted">NCR${doc.ncr_kind === "external" ? ` <span class="pill pill-warn">Внешний</span>` : ""}</div>
               <h2 style="margin:0">${esc(doc.display_number)}</h2>
               ${doc.cost_code ? `<div class="muted" style="margin-top:4px">Cost Code: <strong>${esc(doc.cost_code)}</strong>${doc.cost_code_title ? " — " + esc(doc.cost_code_title) : ""}</div>` : ""}
               <div style="margin-top:6px">${ncrStatusBadge(doc.status)} <span class="muted">${esc(doc.status_label || "")}</span></div>
@@ -10236,7 +12611,7 @@ function renderNcrDetail(doc, meta) {
               <button type="button" class="btn btn-primary btn-sm" onclick="downloadNcrDocx('${doc.id}')">Скачать Word</button>
               <div class="muted" style="font-size:13px;margin-top:8px">
                 ${docMetaPersonLine("Инициатор", doc.creator?.display_name || doc.creator?.short_name, doc.created_at)}<br>
-                ${doc.tech_assignee ? `${docMetaPersonLine("Технолог", doc.tech_assignee.display_name || doc.tech_assignee.short_name, doc.tech_assigned_at)}<br>` : ""}
+                ${doc.tech_submitted_at && doc.tech_assignee ? `${docMetaPersonLine("Технолог", doc.tech_assignee.display_name || doc.tech_assignee.short_name, doc.tech_submitted_at)}<br>` : ""}
                 ${docMetaPersonLine("Закрытие", doc.closer?.display_name || doc.closer?.short_name || "—", doc.closed_at)}<br>
                 Проект: ${esc(doc.project_name || "—")}
               </div>
@@ -10292,9 +12667,158 @@ function renderNcrDetail(doc, meta) {
     </div>`;
   bindAutosizeFields(document.getElementById("pageContent"));
   mountEntitySideChat("ncr", doc.id, doc.display_number);
+  if (doc.can_tech_edit) bindNcrTechAutosave(doc.id);
   mountEntityHistory("ncr", doc.id);
   mountDeletionRequestControls("ncr", doc.id, doc.display_number);
   mountEditRequestControls("ncr", doc.id, doc.display_number);
+}
+
+function renderNcrExternalDetail(doc, meta) {
+  const canEdit = !!doc.can_edit_external;
+  document.getElementById("headerActions").innerHTML = `
+    <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#inbox')">← Дашборд</button>
+    ${canEdit ? `<button type="button" class="btn btn-primary btn-sm" onclick="saveNcrExternal('${doc.id}')">Сохранить</button>` : ""}
+    <button type="button" class="btn btn-secondary btn-sm" onclick="downloadNcrDocx('${doc.id}')">Скачать Word</button>
+    ${doc.can_delete ? adminDeleteFormBtn(doc, "ncr", "display_number") : ""}`;
+
+  const stages = (meta?.detection_stages || doc.detection_stages || []).map((s) =>
+    `<option value="${esc(s)}"${s === doc.detection_stage ? " selected" : ""}>${esc(s)}</option>`
+  ).join("");
+  const closers = (meta?.otk_candidates || []).map((u) =>
+    `<option value="${u.id}"${u.id === doc.closer?.id ? " selected" : ""}>${esc(u.short_name || u.display_name)}</option>`
+  ).join("");
+  const atts = doc.attachments && doc.attachments.length
+    ? doc.attachments
+    : (doc.illustration_url ? [{ id: "legacy", url: doc.illustration_url, original_name: doc.illustration_name || "" }] : []);
+  const canUp = !!doc.can_upload_attachments;
+
+  const readonlyBody = `
+    <div class="grid-2" style="margin-top:14px">
+      <div><span class="muted">Деталь</span><div><strong>${esc(doc.product_name || "—")}</strong></div></div>
+      <div><span class="muted">Номер / S/N</span><div>${esc(doc.part_number || "—")} · ${esc(doc.serial_number || "—")}</div></div>
+      <div><span class="muted">Поставщик</span><div><strong>${esc(doc.supplier_name || "—")}</strong></div></div>
+    </div>
+    <p style="margin-top:12px">${esc(doc.description || "—")}</p>
+    <h3 class="card-title" style="margin-top:16px">4. Выявление</h3>
+    <ul class="muted" style="margin:0;padding-left:18px;line-height:1.7">
+      <li>Аналог на складе: <strong>${esc(doc.similar_defect === "yes" ? "Да/Yes" : doc.similar_defect === "no" ? "Нет/No" : "—")}</strong>${doc.similar_qty ? ` · ${esc(doc.similar_qty)}` : ""}</li>
+      <li>Стадия: <strong>${esc(doc.detection_stage || "—")}</strong></li>
+      <li>Бирка: <strong>${esc(doc.has_tag === "yes" ? "Да/Yes" : doc.has_tag === "no" ? "Нет/No" : "—")}</strong></li>
+      <li>Карантин: <strong>${esc(doc.quarantine === "yes" ? "Да/Yes" : doc.quarantine === "no" ? "Нет/No" : "—")}</strong></li>
+      <li>Ответственность поставщика: <strong>${esc(doc.supplier_issue === "yes" ? "Да/Yes" : doc.supplier_issue === "no" ? "Нет/No" : "—")}</strong>${doc.car_number ? ` · ${esc(doc.car_number)}` : ""}</li>
+    </ul>
+    <h3 class="card-title" style="margin-top:16px">5. Рассмотрение</h3>
+    <p><strong>5.1</strong><br>${esc(doc.root_cause_analysis || "—")}</p>
+    <p><strong>5.2</strong><br>${esc(doc.corrective_requirements || "—")}</p>
+    ${ncrDispositionBlock(doc, true)}
+    <h3 class="card-title" style="margin-top:16px">6. Закрытие</h3>
+    <p>Действия завершены: <strong>${esc(doc.actions_completed === "yes" ? "Да/Yes" : doc.actions_completed === "no" ? "Нет/No" : "—")}</strong></p>
+    <p>Регистр обновлён: <strong>${esc(doc.register_updated === "yes" ? "Да/Yes" : doc.register_updated === "no" ? "Нет/No" : "—")}</strong></p>`;
+
+  const editBody = `
+    <div class="form-stack" id="ncrExternalEditForm">
+      <div class="grid-2">
+        <label class="field"><span>Наименование проекта</span>
+          <input class="input ncr-field" data-ncr="project_name" value="${esc(doc.project_name || "")}" maxlength="256" /></label>
+        <label class="field"><span>Номер NCR</span>
+          <input class="input" value="${esc(doc.display_number || "")}" disabled /></label>
+        <label class="field"><span>Название детали</span>
+          <textarea class="input ncr-field input-autosize" data-ncr="product_name" rows="1" maxlength="512">${esc(doc.product_name || "")}</textarea></label>
+        <label class="field"><span>Номер детали</span>
+          <input class="input ncr-field" data-ncr="part_number" value="${esc(doc.part_number || "")}" maxlength="256" /></label>
+        <label class="field"><span>Серийный номер</span>
+          <input class="input ncr-field" data-ncr="serial_number" value="${esc(doc.serial_number || "")}" maxlength="256" /></label>
+        <label class="field"><span>Поставщик / Supplier</span>
+          <input class="input ncr-field" data-ncr="supplier_name" value="${esc(doc.supplier_name || "")}" maxlength="256" /></label>
+        <label class="field"><span>Ответственный ОТК</span>
+          <select class="select ncr-field" data-ncr="closer_id">
+            <option value="">— выберите —</option>${closers}
+          </select></label>
+      </div>
+      <label class="field"><span>Описание несоответствия</span>
+        <textarea class="input ncr-field" data-ncr="description" rows="4">${esc(doc.description || "")}</textarea></label>
+      <h3 class="card-title" style="margin-top:18px">4. Выявление</h3>
+      <div class="grid-2">
+        ${ncrYnField("similar_defect", "Аналогичный дефект на складе?", doc.similar_defect)}
+        <label class="field"><span>Количество</span>
+          <input class="input ncr-field" data-ncr="similar_qty" value="${esc(doc.similar_qty || "")}" maxlength="64" /></label>
+        <label class="field"><span>Стадия выявления</span>
+          <select class="select ncr-field" data-ncr="detection_stage">
+            <option value="">— выберите —</option>${stages}
+          </select></label>
+        ${ncrYnField("has_tag", "Бирка / стикер о несоответствии?", doc.has_tag)}
+        ${ncrYnField("quarantine", "Перемещены в изолированную зону?", doc.quarantine)}
+        ${ncrYnField("supplier_issue", "Ответственность поставщика?", doc.supplier_issue)}
+        <label class="field"><span>№ ЗВИ / CAR №</span>
+          <input class="input ncr-field" data-ncr="car_number" value="${esc(doc.car_number || "")}" maxlength="128" /></label>
+      </div>
+      <label class="field"><span>Примечания</span>
+        <textarea class="input ncr-field" data-ncr="identification_remarks" rows="2">${esc(doc.identification_remarks || "")}</textarea></label>
+      <h3 class="card-title" style="margin-top:18px">4.1 Классификация причин</h3>
+      <div class="grid-2">
+        ${ncrYnField("cause_operator", "Ошибка оператора", doc.cause_operator)}
+        ${ncrYnField("cause_equipment", "Сбой оборудования", doc.cause_equipment)}
+        ${ncrYnField("cause_drawing", "Ошибка в чертеже / BOM", doc.cause_drawing)}
+        ${ncrYnField("cause_supplier", "Несоответствие от поставщика", doc.cause_supplier)}
+        ${ncrYnField("cause_storage", "Ненадлежащее хранение", doc.cause_storage)}
+        ${ncrYnField("cause_other", "Другое", doc.cause_other)}
+      </div>
+      <label class="field"><span>Примечания</span>
+        <textarea class="input ncr-field" data-ncr="cause_remarks" rows="2">${esc(doc.cause_remarks || "")}</textarea></label>
+      ${ncrExternalExtraSections(doc)}
+    </div>`;
+
+  document.getElementById("pageContent").innerHTML = `
+    <div class="pr-with-chat ncr-with-chat">
+      <div class="pr-with-chat-main ncr-detail-page">
+        <div class="card" style="padding:16px">
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between">
+            <div>
+              <div class="muted">Внешний NCR</div>
+              <h2 style="margin:0">${esc(doc.display_number)}</h2>
+              <div style="margin-top:6px">${ncrStatusBadge(doc.status)} <span class="muted">${esc(doc.status_label || "Внешний")}</span></div>
+            </div>
+            <div class="muted" style="text-align:right;font-size:13px">
+              ${docMetaPersonLine("Инициатор", doc.creator?.display_name || doc.creator?.short_name, doc.created_at)}<br>
+              Проект: ${esc(doc.project_name || "—")}
+            </div>
+          </div>
+          ${canEdit ? editBody : readonlyBody}
+          <h3 class="card-title" style="margin-top:16px">Изображения</h3>
+          <div class="toolbar" style="gap:10px;flex-wrap:wrap;margin-bottom:8px">
+            ${atts.map((a) => `
+              <div style="border:1px solid var(--border,#ddd);border-radius:8px;padding:8px;max-width:220px">
+                ${attachmentThumbLink(a.url, a.original_name || a.caption, 140)}
+                <div style="font-size:12px;margin-top:4px">${fileOpenLink(a.url, a.original_name, a.caption || a.original_name || "Открыть")}</div>
+                ${canUp && a.id !== "legacy" ? `<button type="button" class="btn btn-link btn-sm" onclick="deleteNcrAttachment('${doc.id}','${a.id}')">Удалить</button>` : ""}
+              </div>`).join("") || `<span class="muted">Нет фото</span>`}
+          </div>
+          ${canUp ? `<label class="btn btn-secondary btn-sm" style="cursor:pointer;display:inline-flex;align-items:center;gap:6px">
+              + Фото
+              <input type="file" accept="image/*" multiple hidden onchange="uploadNcrAttachments('${doc.id}', this.files)" />
+            </label>` : ""}
+        </div>
+      </div>
+      ${entityHistoryBlockHtml("ncr", doc.id)}
+      ${entitySideChatHtml("ncr", doc.id, doc.display_number, "Сообщение по NCR… Enter — отправить")}
+    </div>`;
+  bindAutosizeFields(document.getElementById("pageContent"));
+  mountEntitySideChat("ncr", doc.id, doc.display_number);
+  mountEntityHistory("ncr", doc.id);
+  mountDeletionRequestControls("ncr", doc.id, doc.display_number);
+}
+
+async function saveNcrExternal(ncrId) {
+  const root = document.getElementById("ncrExternalEditForm");
+  if (!root) return;
+  const body = ncrCollectFields(root);
+  try {
+    await api(`/api/ncr/${ncrId}/external`, { method: "PATCH", body: JSON.stringify(body) });
+    toast("Сохранено", "success");
+    renderRoute();
+  } catch (e) {
+    toast(e.message, "error");
+  }
 }
 
 function ncrInitiatorEditBlock(doc, meta) {
@@ -10377,15 +12901,15 @@ async function saveNcrInitiatorEdit(ncrId, { resubmit = false } = {}) {
 function ncrDispositionBlock(doc, readonly) {
   const ynLabel = (v) => (v === "yes" ? "Да/Yes" : v === "no" ? "Нет/No" : "—");
   const simpleRows = [
-    ["concession", "Разрешение на отступление"],
     ["scrap", "Утилизация"],
   ];
 
   if (readonly) {
     const actionRows = [
+      ["concession", "Разрешение на отступление", doc.linked_devcon, doc.disp_concession_doc],
       ["rework", "Доработка", doc.linked_rw, doc.disp_rework_doc],
       ["mfg", "Запрос на производство", doc.linked_mr, doc.disp_mfg_doc],
-      ["ecp", "Инженерное изменение", null, doc.disp_ecp_doc],
+      ["ecp", "Инженерное изменение", doc.linked_ecp, doc.disp_ecp_doc],
     ];
     const simpleHtml = simpleRows.map(([k, label]) => {
       const v = doc[`disp_${k}`];
@@ -10397,7 +12921,7 @@ function ncrDispositionBlock(doc, readonly) {
       const v = doc[`disp_${k}`];
       let extra = "";
       if (linked) {
-        const hash = k === "rework" ? "rw" : k === "mfg" ? "mr" : "dr";
+        const hash = k === "concession" ? "devcon" : k === "rework" ? "rw" : k === "mfg" ? "mr" : k === "ecp" ? "ecp" : "dr";
         extra = ` · <button type="button" class="btn btn-link btn-sm" onclick="navigate('#${hash}/${linked.id}')">${esc(linked.number)}</button>
           (${esc(linked.status_label || linked.status)}${linked.is_closed ? ", закрыто" : ""})`;
       } else if (docNo) {
@@ -10419,6 +12943,15 @@ function ncrDispositionBlock(doc, readonly) {
 
   return `${simpleHtml}
     ${ncrDispActionCard(doc, {
+      key: "concession",
+      title: "Разрешение на отступление / DEV-CON",
+      yesLabel: "Да — открыть DEV-CON",
+      onYes: `createDevconFromNcr('${doc.id}')`,
+      linked: doc.linked_devcon,
+      hash: "devcon",
+      hint: "Нажмите «Да» — откроется бланк допуска. NCR можно сдавать параллельно; № подставится после утверждения DEV-CON.",
+    })}
+    ${ncrDispActionCard(doc, {
       key: "rework",
       title: "Доработка / Rework",
       yesLabel: "Да — открыть Rework",
@@ -10438,13 +12971,12 @@ function ncrDispositionBlock(doc, readonly) {
     })}
     ${ncrDispActionCard(doc, {
       key: "ecp",
-      title: "Инженерное изменение",
-      yesLabel: "Да, это изменение",
-      onYes: `ncrSetDisp('${doc.id}','ecp','yes')`,
-      linked: null,
-      hash: "",
-      hint: "Модуль DevCon пока не подключён — достаточно отметить «Да». Форма и № документа появятся позже.",
-      yesOnly: true,
+      title: "Инженерное изменение / ECP",
+      yesLabel: "Да — открыть ECP",
+      onYes: `createEcpFromNcr('${doc.id}')`,
+      linked: doc.linked_ecp,
+      hash: "ecp",
+      hint: "Нажмите «Да» — откроется ECP с номером и данными NCR. Номер сразу встанет в протокол.",
     })}`;
 }
 
@@ -10511,15 +13043,42 @@ async function assignNcrTech(ncrId) {
   }
 }
 
-async function saveNcrTech(ncrId, submit) {
+function bindNcrTechAutosave(ncrId) {
+  const root = document.getElementById("ncrTechForm");
+  if (!root || root.dataset.autosave === "1") return;
+  root.dataset.autosave = "1";
+  let timer = null;
+  const schedule = () => {
+    clearTimeout(timer);
+    const state = document.getElementById("ncrTechSaveState");
+    if (state) state.textContent = "Сохраняю…";
+    timer = setTimeout(() => saveNcrTech(ncrId, false, { silent: true }), 700);
+  };
+  root.addEventListener("input", (e) => {
+    if (e.target.closest("textarea, input")) schedule();
+  });
+  root.addEventListener("change", (e) => {
+    if (e.target.closest("textarea, input, select")) schedule();
+  });
+}
+
+async function saveNcrTech(ncrId, submit, opts) {
+  const silent = !submit && opts?.silent;
   const root = document.getElementById("ncrTechForm");
   const body = ncrCollectFields(root);
   try {
     const path = submit ? `/api/ncr/${ncrId}/tech/submit` : `/api/ncr/${ncrId}/tech`;
     await api(path, { method: "POST", body: JSON.stringify(body) });
-    toast(submit ? "Отправлено на согласование ОТК" : "Сохранено", "success");
+    if (silent) {
+      const state = document.getElementById("ncrTechSaveState");
+      if (state) state.textContent = "Изменения сохранены. Подпись появится у того, кто отправит на согласование.";
+      return;
+    }
+    toast(submit ? "Отправлено на согласование. Подпись — ваша." : "Сохранено", "success");
     renderRoute();
   } catch (e) {
+    const state = document.getElementById("ncrTechSaveState");
+    if (state) state.textContent = e.message || "Не удалось сохранить";
     toast(e.message, "error");
   }
 }
@@ -10549,6 +13108,50 @@ async function downloadNcrDocx(ncrId) {
     URL.revokeObjectURL(url);
   } catch (e) {
     toast(e.message, "error");
+  }
+}
+
+async function createEcpFromNcr(ncrId) {
+  try {
+    const root = document.getElementById("ncrTechForm");
+    if (root) {
+      await api(`/api/ncr/${ncrId}/tech`, { method: "POST", body: JSON.stringify(ncrCollectFields(root)) });
+    }
+    const existing = window._pageAiData?.ncr?.linked_ecp;
+    if (existing?.id) {
+      navigate(`#ecp/${existing.id}`);
+      return;
+    }
+    const doc = await api("/api/ecp", {
+      method: "POST",
+      body: JSON.stringify({ ncr_id: ncrId, sync_ncr_doc: true }),
+    });
+    toast("ECP создан — проверьте бланк", "success");
+    navigate(`#ecp/${doc.id}`);
+  } catch (e) {
+    toast(e.message || "Не удалось создать ECP", "error");
+  }
+}
+
+async function createDevconFromNcr(ncrId) {
+  try {
+    const root = document.getElementById("ncrTechForm");
+    if (root) {
+      await api(`/api/ncr/${ncrId}/tech`, { method: "POST", body: JSON.stringify(ncrCollectFields(root)) });
+    }
+    const existing = window._pageAiData?.ncr?.linked_devcon;
+    if (existing?.id) {
+      navigate(`#devcon/${existing.id}`);
+      return;
+    }
+    const doc = await api("/api/devcon", {
+      method: "POST",
+      body: JSON.stringify({ ncr_id: ncrId, sync_ncr_doc: true }),
+    });
+    toast("DEV-CON создан — заполните бланк", "success");
+    navigate(`#devcon/${doc.id}`);
+  } catch (e) {
+    toast(e.message || "Не удалось создать DEV-CON", "error");
   }
 }
 
@@ -11977,6 +14580,7 @@ function renderDwgDetail(doc, meta) {
         ${revisionsHtml}
       </div>
 
+      ${doc.edit_route_held ? `<p class="muted" style="margin:0;color:var(--danger,#b00020)">Запрос на редактирование ещё не рассмотрен. Цепочка стоит: согласовать и отозвать нельзя, пока администратор не решит.</p>` : ""}
       <div class="toolbar" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
         ${canEdit ? `<button type="button" class="btn btn-secondary" onclick="saveDwg('${doc.id}')">Сохранить</button>` : ""}
         ${doc.can_submit ? `<button type="button" class="btn btn-primary" onclick="submitDwg('${doc.id}')">${doc.skips_lead_on_submit ? "Отправить технологу" : "Отправить ведущему"}</button>` : ""}
@@ -12112,12 +14716,14 @@ async function decideDwg(id, decision) {
   }
 }
 
-/** Модалка веб-камеры → POST /api/face/verify → face_token. Возвращает token или null. */
-function openFaceVerifyModal({ title, hint } = {}) {
+/** Модалка веб-камеры. По умолчанию сверяет лицо вошедшего и возвращает face_token.
+ *  mode: "capture" — только кадр с камеры для журнала склада, без загрузки файла. */
+function openFaceVerifyModal({ title, hint, mode } = {}) {
   return new Promise((resolve) => {
     let stream = null;
     let settled = false;
     const prevClose = window.closeModal;
+    const cameraOnly = mode === "capture";
 
     const finish = (token) => {
       if (settled) return;
@@ -12135,25 +14741,32 @@ function openFaceVerifyModal({ title, hint } = {}) {
 2) Windows → Параметры → Конфиденциальность → Камера — доступ включён;
 3) закройте Teams/Zoom, если камера занята.`;
 
+    const hintHtml = cameraOnly
+      ? ""
+      : `<p class="muted" style="margin:0">${esc(hint || "Посмотрите в камеру и нажмите «Проверить».")}</p>`;
+    const fileHtml = cameraOnly
+      ? ""
+      : `<label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0">
+            Загрузить фото с диска
+            <input id="faceCamFile" type="file" accept="image/*" capture="user" hidden />
+          </label>`;
+
     openModal(
-      title || "Проверка лица",
+      title || (cameraOnly ? "Камера" : "Проверка лица"),
       `<div class="form-stack">
-        <p class="muted" style="margin:0">${esc(hint || "Посмотрите в камеру и нажмите «Проверить».")}</p>
+        ${hintHtml}
         <div style="position:relative;background:#111;border-radius:10px;overflow:hidden;aspect-ratio:4/3;max-height:320px">
           <video id="faceCamVideo" autoplay playsinline muted style="width:100%;height:100%;object-fit:cover;transform:scaleX(-1)"></video>
           <canvas id="faceCamCanvas" hidden></canvas>
         </div>
-        <p id="faceCamStatus" class="muted" style="margin:0;min-height:1.2em;white-space:pre-line">Включение камеры…</p>
+        <p id="faceCamStatus" class="muted" style="margin:0;min-height:1.2em;white-space:pre-line"></p>
         <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn btn-secondary btn-sm" id="faceCamRetry">Запросить камеру снова</button>
-          <label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0">
-            Загрузить фото с диска
-            <input id="faceCamFile" type="file" accept="image/*" capture="user" hidden />
-          </label>
+          <button type="button" class="btn btn-secondary btn-sm" id="faceCamRetry">Камера снова</button>
+          ${fileHtml}
         </div>
       </div>`,
       `<button type="button" class="btn btn-secondary" id="faceCamCancel">Отмена</button>
-       <button type="button" class="btn btn-primary" id="faceCamCapture" disabled>Проверить и подписать</button>`
+       <button type="button" class="btn btn-primary" id="faceCamCapture" disabled>${cameraOnly ? "Снять" : "Проверить и подписать"}</button>`
     );
 
     const video = document.getElementById("faceCamVideo");
@@ -12194,7 +14807,7 @@ function openFaceVerifyModal({ title, hint } = {}) {
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error("Камера недоступна в этом браузере (нужен HTTPS)");
         }
-        setStatus("Запрос доступа к камере…");
+        if (!cameraOnly) setStatus("Запрос доступа к камере…");
         stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false,
@@ -12203,16 +14816,20 @@ function openFaceVerifyModal({ title, hint } = {}) {
           video.srcObject = stream;
           await video.play().catch(() => {});
         }
-        setStatus("Камера готова. Смотрите прямо в объектив.");
+        setStatus(cameraOnly ? "" : "Камера готова. Смотрите прямо в объектив.");
         if (btnCap) btnCap.disabled = false;
       } catch (e) {
         setStatus(faceErrorText(e));
-        toast("Разрешите доступ к камере для этого сайта", "error");
+        if (!cameraOnly) toast("Разрешите доступ к камере для этого сайта", "error");
         if (btnCap) btnCap.disabled = true;
       }
     };
 
     const verifyDataUrl = async (dataUrl) => {
+      if (mode === "capture") {
+        finish(dataUrl);
+        return;
+      }
       if (btnCap) btnCap.disabled = true;
       setStatus("Проверка…");
       try {
@@ -12234,23 +14851,25 @@ function openFaceVerifyModal({ title, hint } = {}) {
 
     btnCancel?.addEventListener("click", () => finish(null));
     btnRetry?.addEventListener("click", () => startCamera());
-    fileInput?.addEventListener("change", async () => {
-      const file = fileInput.files?.[0];
-      if (!file) return;
-      try {
-        const dataUrl = await new Promise((res, rej) => {
-          const reader = new FileReader();
-          reader.onload = () => res(String(reader.result || ""));
-          reader.onerror = () => rej(new Error("Не удалось прочитать файл"));
-          reader.readAsDataURL(file);
-        });
-        await verifyDataUrl(dataUrl);
-      } catch (e) {
-        toast(e.message || "Файл не принят", "error");
-      } finally {
-        fileInput.value = "";
-      }
-    });
+    if (!cameraOnly) {
+      fileInput?.addEventListener("change", async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        try {
+          const dataUrl = await new Promise((res, rej) => {
+            const reader = new FileReader();
+            reader.onload = () => res(String(reader.result || ""));
+            reader.onerror = () => rej(new Error("Не удалось прочитать файл"));
+            reader.readAsDataURL(file);
+          });
+          await verifyDataUrl(dataUrl);
+        } catch (e) {
+          toast(e.message || "Файл не принят", "error");
+        } finally {
+          fileInput.value = "";
+        }
+      });
+    }
 
     window.closeModal = function faceAwareClose() {
       window.closeModal = prevClose;
@@ -12824,27 +15443,21 @@ async function saveRwCreate() {
 }
 
 function rwLineRowHtml(rwId, ln, idx, { canEdit = false, canMaster = false, canQc = false } = {}) {
+  // Уникальные name + autocomplete=new-password — иначе Chrome копирует значения с верхней строки.
+  const nid = esc(ln.id || `new-${idx}`);
+  const field = (key, val, style = "") =>
+    `<input class="input rw-line" data-f="${key}" name="rw-${nid}-${key}" id="rw-${nid}-${key}" `
+    + `autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" `
+    + `${style ? `style="${style}" ` : ""}value="${esc(val || "")}" />`;
   return `
     <tr data-line-id="${ln.id}">
       <td>${idx + 1}</td>
-      <td>${canEdit
-        ? `<input class="input rw-line" data-f="action" value="${esc(ln.action || "")}" />`
-        : esc(ln.action || "—")}</td>
-      <td>${canEdit
-        ? `<input class="input rw-line" data-f="assembly_drawing" value="${esc(ln.assembly_drawing || "")}" />`
-        : esc(ln.assembly_drawing || "—")}</td>
-      <td>${canEdit
-        ? `<input class="input rw-line" data-f="assembly_rev" value="${esc(ln.assembly_rev || "")}" style="width:70px" />`
-        : esc(ln.assembly_rev || "—")}</td>
-      <td>${canEdit
-        ? `<input class="input rw-line" data-f="component_no" value="${esc(ln.component_no || "")}" />`
-        : esc(ln.component_no || "—")}</td>
-      <td>${canEdit
-        ? `<input class="input rw-line" data-f="component_rev" value="${esc(ln.component_rev || "")}" style="width:70px" />`
-        : esc(ln.component_rev || "—")}</td>
-      <td>${canEdit
-        ? `<input class="input rw-line" data-f="qty" value="${esc(ln.qty || "")}" style="width:70px" />`
-        : esc(ln.qty || "—")}</td>
+      <td>${canEdit ? field("action", ln.action) : esc(ln.action || "—")}</td>
+      <td>${canEdit ? field("assembly_drawing", ln.assembly_drawing) : esc(ln.assembly_drawing || "—")}</td>
+      <td>${canEdit ? field("assembly_rev", ln.assembly_rev, "width:70px") : esc(ln.assembly_rev || "—")}</td>
+      <td>${canEdit ? field("component_no", ln.component_no) : esc(ln.component_no || "—")}</td>
+      <td>${canEdit ? field("component_rev", ln.component_rev, "width:70px") : esc(ln.component_rev || "—")}</td>
+      <td>${canEdit ? field("qty", ln.qty, "width:70px") : esc(ln.qty || "—")}</td>
       <td>${canMaster
         ? `<input class="input rw-master-line" data-f="completed_prod" value="${esc(ln.completed_prod || "")}" />`
         : esc(ln.completed_prod || "—")}</td>
@@ -13062,6 +15675,7 @@ function renderRwDetail(doc, meta) {
   mountEntityHistory("rw", doc.id);
   mountDeletionRequestControls("rw", doc.id, doc.number);
   mountEditRequestControls("rw", doc.id, doc.number);
+  if (canEdit) bindRwLineAutosave(doc.id);
 }
 
 function rwCollectHeader() {
@@ -13077,27 +15691,96 @@ function rwCollectHeader() {
   };
 }
 
+/** Очередь сохранений RW: параллельный autosave+«Сохранить» иначе ломает строки через pendingMutations. */
+window._rwSaveChain = window._rwSaveChain || Promise.resolve();
+
+function enqueueRwSave(task) {
+  const run = window._rwSaveChain.then(task, task);
+  window._rwSaveChain = run.catch(() => {});
+  return run;
+}
+
+function rwCollectLineBody(tr) {
+  const body = {};
+  tr?.querySelectorAll?.(".rw-line")?.forEach((el) => {
+    const key = el.getAttribute("data-f");
+    if (key) body[key] = el.value;
+  });
+  return body;
+}
+
+async function saveRwLineById(rwId, lineId, body) {
+  if (!lineId || !body || !Object.keys(body).length) return;
+  await api(`/api/rw/${rwId}/lines/${lineId}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+    dedupeKey: `rw-line:${rwId}:${lineId}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`,
+  });
+}
+
 async function saveRwLines(rwId) {
   const rows = [...document.querySelectorAll("#rwLinesBody tr[data-line-id]")];
   for (const tr of rows) {
     const lineId = tr.getAttribute("data-line-id");
-    const body = {};
-    tr.querySelectorAll(".rw-line").forEach((el) => {
-      body[el.getAttribute("data-f")] = el.value;
-    });
-    if (Object.keys(body).length) {
-      await api(`/api/rw/${rwId}/lines/${lineId}`, { method: "PATCH", body: JSON.stringify(body) });
-    }
+    if (!lineId) continue;
+    await saveRwLineById(rwId, lineId, rwCollectLineBody(tr));
   }
 }
 
-async function saveRwDetail(rwId) {
-  const body = rwCollectHeader();
-  const projErr = validateTechProjectFields(body);
-  if (projErr) return toast(projErr, "error");
-  try {
-    await api(`/api/rw/${rwId}`, { method: "PATCH", body: JSON.stringify(body) });
+/** Черновик: перед +строка / фото / удаление — сбросить поля в БД, иначе renderRoute сотрёт несохранённое. */
+async function flushRwDraft(rwId, { validateProject = false, requireEdit = true } = {}) {
+  return enqueueRwSave(async () => {
+    if (!(window._rwDoc?.can_edit)) {
+      if (requireEdit) throw new Error("Документ нельзя редактировать (не черновик)");
+      return;
+    }
+    const body = rwCollectHeader();
+    if (validateProject) {
+      const projErr = validateTechProjectFields(body);
+      if (projErr) throw new Error(projErr);
+    }
+    await api(`/api/rw/${rwId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+      dedupeKey: `rw-header:${rwId}:${Date.now()}`,
+    });
     await saveRwLines(rwId);
+  });
+}
+
+function bindRwLineAutosave(rwId) {
+  const tbody = document.getElementById("rwLinesBody");
+  if (!tbody || tbody.dataset.rwAutosave === "1") return;
+  tbody.dataset.rwAutosave = "1";
+  const timers = new Map();
+  const scheduleLine = (lineId, tr) => {
+    if (!(window._rwDoc?.can_edit) || !lineId) return;
+    clearTimeout(timers.get(lineId));
+    timers.set(
+      lineId,
+      setTimeout(() => {
+        enqueueRwSave(async () => {
+          const live = document.querySelector(`#rwLinesBody tr[data-line-id="${lineId}"]`) || tr;
+          await saveRwLineById(rwId, lineId, rwCollectLineBody(live));
+        }).catch((e) => toast(e.message || "Не удалось сохранить строку", "error"));
+      }, 700)
+    );
+  };
+  tbody.addEventListener("input", (ev) => {
+    if (!ev.target?.classList?.contains("rw-line")) return;
+    const tr = ev.target.closest("tr[data-line-id]");
+    scheduleLine(tr?.getAttribute("data-line-id"), tr);
+  });
+  tbody.addEventListener("change", (ev) => {
+    if (!ev.target?.classList?.contains("rw-line")) return;
+    const tr = ev.target.closest("tr[data-line-id]");
+    scheduleLine(tr?.getAttribute("data-line-id"), tr);
+  });
+}
+
+async function saveRwDetail(rwId) {
+  try {
+    await flushRwDraft(rwId, { validateProject: true });
     toast("Сохранено", "success");
     renderRoute();
   } catch (e) {
@@ -13107,16 +15790,38 @@ async function saveRwDetail(rwId) {
 
 async function addRwLine(rwId) {
   try {
+    await flushRwDraft(rwId);
     const tbody = document.getElementById("rwLinesBody");
     const existingIds = new Set(
-      [...(tbody?.querySelectorAll("tr[data-line-id]") || [])].map((tr) => tr.getAttribute("data-line-id"))
+      [...(tbody?.querySelectorAll("tr[data-line-id]") || [])]
+        .map((tr) => tr.getAttribute("data-line-id"))
+        .filter(Boolean)
     );
-    const doc = await api(`/api/rw/${rwId}/lines`, { method: "POST", body: JSON.stringify({}) });
-    const newLine = (doc.lines || []).find((ln) => !existingIds.has(ln.id)) || (doc.lines || []).at(-1);
-    if (!tbody || !newLine) {
+    const doc = await api(`/api/rw/${rwId}/lines`, {
+      method: "POST",
+      body: JSON.stringify({}),
+      dedupeKey: `rw-add-line:${rwId}:${Date.now()}`,
+    });
+    window._rwDoc = { ...(window._rwDoc || {}), ...doc, can_edit: true };
+    const newId = doc.new_line_id || (doc.lines || []).find((ln) => !existingIds.has(ln.id))?.id;
+    const fromServer = (doc.lines || []).find((ln) => ln.id === newId);
+    if (!tbody || !newId || !fromServer) {
       toast("Строка добавлена", "info");
-      return;
+      return renderRoute();
     }
+    // Всегда рисуем ПУСТУЮ строку — сервер так и создаёт; не берём .at(-1) с данными первой.
+    const blankLine = {
+      id: newId,
+      sort_order: fromServer.sort_order,
+      action: "",
+      assembly_drawing: "",
+      assembly_rev: "",
+      component_no: "",
+      component_rev: "",
+      qty: "",
+      completed_prod: "",
+      signed_qc: "",
+    };
     tbody.querySelector("tr td[colspan]")?.closest("tr")?.remove();
     const rwDoc = window._rwDoc || {};
     const flags = {
@@ -13125,8 +15830,21 @@ async function addRwLine(rwId) {
       canQc: !!rwDoc.can_edit_qc,
     };
     const idx = tbody.querySelectorAll("tr[data-line-id]").length;
-    tbody.insertAdjacentHTML("beforeend", rwLineRowHtml(rwId, newLine, idx, flags));
+    tbody.insertAdjacentHTML("beforeend", rwLineRowHtml(rwId, blankLine, idx, flags));
     reindexRwLineRows();
+    const tr = tbody.querySelector(`tr[data-line-id="${newId}"]`);
+    tr?.querySelectorAll(".rw-line").forEach((el) => {
+      el.value = "";
+      el.defaultValue = "";
+    });
+    const newInput = tr?.querySelector('.rw-line[data-f="action"]');
+    if (newInput) {
+      newInput.readOnly = true;
+      newInput.focus();
+      setTimeout(() => {
+        newInput.readOnly = false;
+      }, 50);
+    }
     toast("Строка добавлена", "info");
   } catch (e) {
     toast(e.message || "Ошибка", "error");
@@ -13134,7 +15852,11 @@ async function addRwLine(rwId) {
 }
 
 async function deleteRwLine(rwId, lineId) {
+  const tr = document.querySelector(`#rwLinesBody tr[data-line-id="${lineId}"]`);
+  const action = tr?.querySelector('.rw-line[data-f="action"]')?.value?.trim() || "";
+  if (action && !(await confirmModal("Удалить строку мероприятия?", "Удаление", true))) return;
   try {
+    await flushRwDraft(rwId);
     await api(`/api/rw/${rwId}/lines/${lineId}`, { method: "DELETE" });
     const tbody = document.getElementById("rwLinesBody");
     tbody?.querySelector(`tr[data-line-id="${lineId}"]`)?.remove();
@@ -13157,6 +15879,7 @@ async function uploadRwAttachments(rwId, fileList) {
   const files = [...(fileList || [])].filter(Boolean);
   if (!files.length) return;
   try {
+    await flushRwDraft(rwId);
     for (const file of files) {
       const fd = new FormData();
       fd.append("file", file);
@@ -13171,6 +15894,7 @@ async function uploadRwAttachments(rwId, fileList) {
 
 async function deleteRwAttachment(rwId, attId) {
   try {
+    await flushRwDraft(rwId);
     await api(`/api/rw/${rwId}/attachments/${attId}`, { method: "DELETE" });
     renderRoute();
   } catch (e) {
@@ -13179,12 +15903,8 @@ async function deleteRwAttachment(rwId, attId) {
 }
 
 async function submitRw(rwId) {
-  const body = rwCollectHeader();
-  const projErr = validateTechProjectFields(body);
-  if (projErr) return toast(projErr, "error");
   try {
-    await api(`/api/rw/${rwId}`, { method: "PATCH", body: JSON.stringify(body) });
-    await saveRwLines(rwId);
+    await flushRwDraft(rwId, { validateProject: true });
     await api(`/api/rw/${rwId}/submit`, { method: "POST", body: "{}" });
     toast("Отправлено на согласование", "success");
     renderRoute();
@@ -13357,6 +16077,7 @@ async function renderWhBoard() {
           <h1 class="page-title">Запросы на склад</h1>
           <p class="page-subtitle muted">Цех из Rework / ПЗ запрашивает материалы → начальник склада выдаёт</p>
         </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#wh-journal')">Журнал</button>
       </div>
       ${rows.length
         ? stageKanbanHtml(rows.map((r) => ({ ...r, kind: "wh" })), WH_KANBAN_COLS, whInboxCard)
@@ -13364,6 +16085,416 @@ async function renderWhBoard() {
   } catch (e) {
     document.getElementById("pageContent").innerHTML =
       `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
+  }
+}
+
+function whJournalDay(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function whJournalOptions(rows, key) {
+  return [...new Set(rows.map((row) => row[key]).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru"));
+}
+
+function readWhJournalFilters() {
+  const saved = window._whJournalFilters || {};
+  const value = (id, fallback) => document.getElementById(id)?.value ?? fallback ?? "";
+  return {
+    recipient: value("whFilterRecipient", saved.recipient),
+    issuer: value("whFilterIssuer", saved.issuer),
+    item: value("whFilterItem", saved.item),
+    from: value("whFilterFrom", saved.from),
+    to: value("whFilterTo", saved.to),
+    status: value("whFilterStatus", saved.status),
+  };
+}
+
+function whJournalShown(rows, filters) {
+  return rows.filter((row) => {
+    if (filters.recipient && row.recipient_name !== filters.recipient) return false;
+    if (filters.issuer && row.issuer_name !== filters.issuer) return false;
+    if (filters.item && !String(row.item_name || "").toLowerCase().includes(filters.item.trim().toLowerCase())) return false;
+    const day = whJournalDay(row.created_at);
+    if (filters.from && day && day < filters.from) return false;
+    if (filters.to && day && day > filters.to) return false;
+    if (filters.status === "open" && !(row.expect_return && !row.returned_at)) return false;
+    if (filters.status === "done" && !row.returned_at) return false;
+    return true;
+  });
+}
+
+function fillWhJournalTable() {
+  const rows = window._whJournalRows || [];
+  const filters = readWhJournalFilters();
+  window._whJournalFilters = filters;
+  const shown = whJournalShown(rows, filters);
+  const count = document.getElementById("whJournalCount");
+  if (count) count.textContent = shown.length === rows.length ? String(rows.length) : `${shown.length} из ${rows.length}`;
+  const body = document.getElementById("whJournalBody");
+  if (!body) return;
+  const deletedView = !!window._whJournalDeletedView;
+  const canDelete = !!window._whJournalCanDelete && !deletedView;
+  const canEdit = !!window._whJournalCanEdit && !deletedView;
+  body.innerHTML = shown.length
+    ? `<div class="table-wrap"><table class="data-table">
+        <thead><tr>
+          <th>Дата</th><th>Товар</th><th>Кол-во</th><th>Забрал</th><th>Подпись</th><th>Отдал</th>
+          <th>${deletedView ? "Удалил" : "Возврат"}</th>
+          <th>${deletedView ? "Почему удалили" : "Комментарий"}</th>
+          ${canEdit || canDelete || deletedView ? "<th></th>" : ""}
+        </tr></thead>
+        <tbody>${shown.map((row) => `<tr>
+          <td>${esc(formatDocDate(deletedView ? row.deleted_at : row.created_at))}</td>
+          <td>${esc(row.item_name || "—")}${row.supplier_name ? `<div class="muted">${esc(row.supplier_name)}</div>` : (row.from_stock ? `<div class="muted">со склада</div>` : "")}</td>
+          <td>${esc([row.qty, row.unit].filter(Boolean).join(" "))}</td>
+          <td>${esc(row.recipient_name || "—")}</td>
+          <td>${sigMarkHtml(row.recipient_name, true)}</td>
+          <td>${esc(row.issuer_name || "—")}</td>
+          <td>${deletedView
+            ? esc(row.deleted_by_name || "—")
+            : (row.returned_at ? esc(formatDocDate(row.returned_at)) : (row.expect_return ? "к возврату" : "—"))}</td>
+          <td>${esc(deletedView ? (row.delete_comment || "—") : (row.comment || "—"))}</td>
+          ${canEdit || canDelete
+            ? `<td style="white-space:nowrap">
+                ${canEdit ? `<button type="button" class="btn btn-secondary btn-sm" data-wh-edit="${esc(row.id)}" style="margin-right:6px">Изменить</button>` : ""}
+                ${canDelete ? `<button type="button" class="btn btn-danger btn-sm" data-wh-del="${esc(row.id)}">Удалить</button>` : ""}
+              </td>`
+            : (deletedView
+              ? `<td class="muted" style="font-size:12px;white-space:nowrap">выдано ${esc(formatDocDate(row.created_at))}</td>`
+              : "")}
+        </tr>`).join("")}</tbody>
+      </table></div>`
+    : `<p class="muted wh-journal-empty">${deletedView ? "Удалённых записей нет" : "Нет записей"}</p>`;
+  body.querySelectorAll("[data-wh-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => openWhIssueEdit(btn.getAttribute("data-wh-edit")));
+  });
+  body.querySelectorAll("[data-wh-del]").forEach((btn) => {
+    btn.addEventListener("click", () => deleteWhJournalIssue(btn.getAttribute("data-wh-del")));
+  });
+}
+
+function paintWhJournal(canRecord) {
+  const rows = window._whJournalRows || [];
+  const filters = window._whJournalFilters || { recipient: "", issuer: "", item: "", from: "", to: "", status: "" };
+  const option = (name, selected) => `<option value="${esc(name)}"${name === selected ? " selected" : ""}>${esc(name)}</option>`;
+  const recipients = whJournalOptions(rows, "recipient_name");
+  const issuers = whJournalOptions(rows, "issuer_name");
+  const staff = window._whJournalStaff || [];
+  const issuerId = window._whIssueIssuer || (staff.some((person) => person.id === currentUser?.id) ? currentUser.id : "");
+  const form = canRecord
+    ? `<form class="card" id="whJournalForm">
+        <div id="whIssueLines" class="wh-issue-lines"></div>
+        <label>Найти в остатках<input class="input" id="whStockSearch" placeholder="Название, номер, поставщик" autocomplete="off" /></label>
+        <div class="wh-journal-form">
+          <label>Товар<input class="input" id="whJournalItem" autocomplete="off" /></label>
+          <label>Кол-во<input class="input" id="whJournalQty" autocomplete="off" /></label>
+          <label>Ед.<input class="input" id="whJournalUnit" autocomplete="off" placeholder="шт" /></label>
+          <label>Комментарий<input class="input" id="whJournalComment" autocomplete="off" /></label>
+          <label class="wh-journal-check"><input type="checkbox" id="whJournalReturn" /> С возвратом</label>
+          <button type="submit" class="btn btn-secondary">Добавить</button>
+        </div>
+        <div class="wh-journal-actions">
+          <label>Отдал
+            <select class="select" id="whJournalIssuer">
+              <option value="">Выберите</option>
+              ${staff.map((person) => `<option value="${esc(person.id)}"${person.id === issuerId ? " selected" : ""}>${esc(person.name)}</option>`).join("")}
+            </select>
+          </label>
+          <button type="button" class="btn btn-primary" id="whIssueSave">Записать</button>
+          <button type="button" class="btn btn-secondary" id="whReturnOpen">Возврат</button>
+        </div>
+      </form>`
+    : "";
+  document.getElementById("pageContent").innerHTML = `
+    <div class="wh-journal-page">
+      ${form}
+      <section class="card wh-journal-card">
+        <div class="wh-journal-head">
+          <h1 class="page-title">Журнал</h1>
+          <div class="toolbar" style="gap:8px;flex-wrap:wrap;align-items:center">
+            <button type="button" class="btn btn-sm ${!window._whJournalDeletedView ? "btn-primary" : "btn-secondary"}" id="whJournalTabActive">Выданные</button>
+            <button type="button" class="btn btn-sm ${window._whJournalDeletedView ? "btn-primary" : "btn-secondary"}" id="whJournalTabDeleted">Удалённые</button>
+            <span class="muted" id="whJournalCount"></span>
+          </div>
+        </div>
+        <div class="wh-journal-filters">
+          <label>Забрал
+            <select class="select" id="whFilterRecipient">
+              <option value="">Все</option>
+              ${recipients.map((name) => option(name, filters.recipient)).join("")}
+            </select>
+          </label>
+          <label>Отдал
+            <select class="select" id="whFilterIssuer">
+              <option value="">Все</option>
+              ${issuers.map((name) => option(name, filters.issuer)).join("")}
+            </select>
+          </label>
+          <label>Товар<input class="input" id="whFilterItem" value="${esc(filters.item)}" autocomplete="off" /></label>
+          <label>С<input class="input" id="whFilterFrom" type="date" value="${esc(filters.from)}" /></label>
+          <label>По<input class="input" id="whFilterTo" type="date" value="${esc(filters.to)}" /></label>
+          <label>Возврат
+            <select class="select" id="whFilterStatus">
+              <option value=""${filters.status === "" ? " selected" : ""}>Все</option>
+              <option value="open"${filters.status === "open" ? " selected" : ""}>К возврату</option>
+              <option value="done"${filters.status === "done" ? " selected" : ""}>Возвращено</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-secondary" id="whFilterReset">Сбросить</button>
+        </div>
+        <div id="whJournalBody"></div>
+      </section>
+    </div>`;
+  document.getElementById("whJournalForm")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    addWhIssueLine();
+  });
+  document.getElementById("whIssueSave")?.addEventListener("click", submitWhJournal);
+  document.getElementById("whJournalIssuer")?.addEventListener("change", (event) => {
+    window._whIssueIssuer = event.currentTarget.value;
+  });
+  document.getElementById("whReturnOpen")?.addEventListener("click", openWhReturnPicker);
+  document.getElementById("whJournalTabActive")?.addEventListener("click", () => {
+    if (!window._whJournalDeletedView) return;
+    window._whJournalDeletedView = false;
+    renderWhJournal();
+  });
+  document.getElementById("whJournalTabDeleted")?.addEventListener("click", () => {
+    if (window._whJournalDeletedView) return;
+    window._whJournalDeletedView = true;
+    renderWhJournal();
+  });
+  ["whFilterRecipient", "whFilterIssuer", "whFilterFrom", "whFilterTo", "whFilterStatus"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", fillWhJournalTable);
+  });
+  document.getElementById("whFilterItem")?.addEventListener("input", fillWhJournalTable);
+  document.getElementById("whFilterReset")?.addEventListener("click", () => {
+    window._whJournalFilters = { recipient: "", issuer: "", item: "", from: "", to: "", status: "" };
+    ["whFilterRecipient", "whFilterIssuer", "whFilterItem", "whFilterFrom", "whFilterTo", "whFilterStatus"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    });
+    fillWhJournalTable();
+  });
+  fillWhJournalTable();
+  renderWhIssueLines();
+}
+
+function openWhIssueEdit(issueId) {
+  const row = (window._whJournalRows || []).find((item) => item.id === issueId);
+  if (!row) return;
+  const staff = [...(window._whJournalStaff || [])];
+  if (row.issuer_id && !staff.some((person) => person.id === row.issuer_id)) {
+    staff.unshift({ id: row.issuer_id, name: row.issuer_name || "—" });
+  }
+  const returned = !!row.returned_at;
+  openModal(
+    "Изменить выдачу",
+    `<div class="form-stack">
+      <label class="field"><span>Товар</span><input class="input" id="whEditItem" value="${esc(row.item_name || "")}" ${row.from_stock ? "disabled" : ""} /></label>
+      ${row.from_stock ? `<p class="muted" style="margin:0">Со склада${row.supplier_name ? `: ${esc(row.supplier_name)}` : ""}. Название берётся из справочника.</p>` : ""}
+      <div class="grid-2">
+        <label class="field"><span>Кол-во</span><input class="input" id="whEditQty" value="${esc(row.qty || "")}" /></label>
+        <label class="field"><span>Ед.</span><input class="input" id="whEditUnit" value="${esc(row.unit || "")}" placeholder="шт" /></label>
+      </div>
+      <label class="field"><span>Комментарий</span><input class="input" id="whEditComment" value="${esc(row.comment || "")}" /></label>
+      <label class="field"><span>Отдал</span>
+        <select class="select" id="whEditIssuer">
+          ${staff.map((person) => `<option value="${esc(person.id)}"${person.id === row.issuer_id ? " selected" : ""}>${esc(person.name)}</option>`).join("")}
+        </select>
+      </label>
+      <label class="wh-journal-check"><input type="checkbox" id="whEditReturn"${row.expect_return ? " checked" : ""}${returned ? " disabled" : ""} /> С возвратом</label>
+      <p class="muted" style="margin:0">Забрал: ${esc(row.recipient_name || "—")}. Подпись не меняется.</p>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" id="whEditCancel">Отмена</button>
+     <button type="button" class="btn btn-primary" id="whEditSave">Сохранить</button>`
+  );
+  document.getElementById("whEditCancel")?.addEventListener("click", closeModal);
+  document.getElementById("whEditSave")?.addEventListener("click", () => saveWhIssueEdit(row.id));
+}
+
+async function saveWhIssueEdit(issueId) {
+  const itemName = document.getElementById("whEditItem")?.value?.trim() || "";
+  const qty = document.getElementById("whEditQty")?.value?.trim() || "";
+  if (!itemName) return toast("Укажите товар", "error");
+  if (!qty) return toast("Укажите количество", "error");
+  try {
+    await api(`/api/wh/journal/${issueId}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        item_name: itemName,
+        qty,
+        unit: document.getElementById("whEditUnit")?.value?.trim() || "",
+        comment: document.getElementById("whEditComment")?.value?.trim() || "",
+        expect_return: !!document.getElementById("whEditReturn")?.checked,
+        issuer_id: document.getElementById("whEditIssuer")?.value || "",
+      }),
+    });
+    closeModal();
+    toast("Сохранено", "success");
+    renderWhJournal();
+  } catch (e) {
+    toast(e.message || "Не удалось сохранить", "error");
+  }
+}
+
+async function deleteWhJournalIssue(issueId) {
+  if (!issueId) return;
+  const comment = window.prompt("Комментарий обязателен — почему удаляете эту выдачу?");
+  if (comment === null) return;
+  const text = String(comment || "").trim();
+  if (!text) {
+    toast("Укажите комментарий", "error");
+    return;
+  }
+  try {
+    await api(`/api/wh/journal/${issueId}/delete`, {
+      method: "POST",
+      body: JSON.stringify({ comment: text }),
+    });
+    toast("Удалено", "success");
+    renderWhJournal();
+  } catch (e) {
+    toast(e.message || "Не удалось удалить", "error");
+  }
+}
+
+async function renderWhJournal() {
+  document.getElementById("pageTitle").textContent = "Журнал";
+  document.getElementById("headerActions").innerHTML = "";
+  if (!window._whJournalRows) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  }
+  try {
+    const deleted = !!window._whJournalDeletedView;
+    const data = await api(`/api/wh/journal${deleted ? "?deleted=1" : ""}`);
+    window._whJournalRows = data.items || [];
+    window._whJournalStaff = data.staff || [];
+    window._whJournalCanRecord = !!data.can_record && !deleted;
+    window._whJournalCanDelete = !!data.can_delete;
+    window._whJournalCanEdit = !!data.can_edit;
+    window._whJournalDeletedView = !!data.deleted_view || deleted;
+    paintWhJournal(window._whJournalCanRecord);
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML =
+      `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
+  }
+}
+
+async function submitWhJournal() {
+  const pending = readWhIssueLine();
+  const lines = [...(window._whIssueDraft || [])];
+  if (pending.item_name || pending.qty) {
+    if (!pending.item_name) return toast("Укажите товар", "error");
+    if (!pending.qty) return toast("Укажите количество", "error");
+    lines.push(pending);
+  }
+  if (!lines.length) return toast("Добавьте товар", "error");
+  const issuerId = document.getElementById("whJournalIssuer")?.value || "";
+  if (!issuerId) return toast("Укажите, кто отдал", "error");
+  window._whIssueIssuer = issuerId;
+  window._whJournalFilters = readWhJournalFilters();
+  const image = await openFaceVerifyModal({ mode: "capture" });
+  if (!image) return;
+  try {
+    const saved = await api("/api/wh/journal", {
+      method: "POST",
+      body: JSON.stringify({ lines, issuer_id: issuerId, image_base64: image }),
+      timeout: 45000,
+    });
+    window._whIssueDraft = [];
+    toast(saved.count > 1 ? `Записано: ${saved.count}` : "Записано", "success");
+    renderWhJournal();
+  } catch (e) {
+    toast(e.message || "Не удалось записать", "error");
+  }
+}
+
+function readWhIssueLine() {
+  return {
+    item_name: document.getElementById("whJournalItem")?.value?.trim() || "",
+    qty: document.getElementById("whJournalQty")?.value?.trim() || "",
+    unit: document.getElementById("whJournalUnit")?.value?.trim() || "",
+    comment: document.getElementById("whJournalComment")?.value?.trim() || "",
+    expect_return: !!document.getElementById("whJournalReturn")?.checked,
+  };
+}
+
+function addWhIssueLine() {
+  const line = readWhIssueLine();
+  if (!line.item_name) return toast("Укажите товар", "error");
+  if (!line.qty) return toast("Укажите количество", "error");
+  window._whIssueDraft = [...(window._whIssueDraft || []), line];
+  ["whJournalItem", "whJournalQty", "whJournalUnit", "whJournalComment"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
+  const mark = document.getElementById("whJournalReturn");
+  if (mark) mark.checked = false;
+  document.getElementById("whJournalItem")?.focus();
+  renderWhIssueLines();
+}
+
+function renderWhIssueLines() {
+  const box = document.getElementById("whIssueLines");
+  if (!box) return;
+  const lines = window._whIssueDraft || [];
+  box.innerHTML = lines.map((line, index) => `<div class="wh-issue-line">
+      <strong>${esc(line.item_name)}</strong>
+      ${line.pile_id ? `<span class="muted">${esc(line.supplier_name || "со склада")}${line.free_qty != null ? ` · свободно ${esc(line.free_qty)}` : ""}</span>` : `<span class="muted">вручную</span>`}
+      <input class="input" data-qty="${index}" value="${esc(line.qty || "")}" style="width:84px" />
+      <span>${esc(line.unit || "")}</span>
+      ${line.expect_return ? `<span>с возвратом</span>` : ""}
+      ${line.comment ? `<span class="muted">${esc(line.comment)}</span>` : ""}
+      <button type="button" data-remove="${index}" aria-label="Убрать">×</button>
+    </div>`).join("");
+  box.querySelectorAll("[data-qty]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const index = Number(input.getAttribute("data-qty"));
+      if (window._whIssueDraft?.[index]) window._whIssueDraft[index].qty = input.value;
+    });
+  });
+  box.querySelectorAll("[data-remove]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const index = Number(btn.getAttribute("data-remove"));
+      window._whIssueDraft = (window._whIssueDraft || []).filter((_, i) => i !== index);
+      renderWhIssueLines();
+    });
+  });
+}
+
+function openWhReturnPicker() {
+  const open = (window._whJournalRows || []).filter((row) => row.expect_return && !row.returned_at);
+  if (!open.length) return toast("Нет возвратов", "error");
+  openModal(
+    "Возврат",
+    `<div class="wh-return-list">${open.map((row) => `<button type="button" class="wh-return-item" data-id="${esc(row.id)}">
+        <strong>${esc(row.item_name)}</strong>
+        <span>${esc([row.qty, row.unit].filter(Boolean).join(" "))}</span>
+        <span class="muted">${esc(row.recipient_name || "")} · ${esc(formatDocDate(row.created_at))}</span>
+        ${row.comment ? `<span class="muted">${esc(row.comment)}</span>` : ""}
+      </button>`).join("")}</div>`,
+    `<button type="button" class="btn btn-secondary" id="whReturnClose">Закрыть</button>`
+  );
+  document.getElementById("whReturnClose")?.addEventListener("click", closeModal);
+  document.querySelectorAll(".wh-return-item").forEach((btn) => {
+    btn.addEventListener("click", () => returnWhIssue(btn.getAttribute("data-id")));
+  });
+}
+
+async function returnWhIssue(id) {
+  if (!id) return;
+  try {
+    await api(`/api/wh/journal/${id}/return`, { method: "POST" });
+    closeModal();
+    toast("Возврат записан", "success");
+    renderWhJournal();
+  } catch (e) {
+    toast(e.message || "Не удалось записать возврат", "error");
   }
 }
 
@@ -13776,6 +16907,1061 @@ function ackStatusBadge(status) {
   return `<span class="pill ${map[status] || "pill-muted"}">${esc(labels[status] || status)}</span>`;
 }
 
+function ecpYnField(name, label, value) {
+  const yes = value === true ? "checked" : "";
+  const no = value === false ? "checked" : "";
+  return `<fieldset class="field" style="border:0;padding:0;margin:0">
+    <span>${esc(label)}</span>
+    <label style="margin-right:12px"><input type="radio" name="${esc(name)}" value="yes" ${yes} /> Да</label>
+    <label><input type="radio" name="${esc(name)}" value="no" ${no} /> Нет</label>
+  </fieldset>`;
+}
+
+function ecpRadioValue(name) {
+  const el = document.querySelector(`input[name="${name}"]:checked`);
+  if (!el) return null;
+  return el.value === "yes";
+}
+
+function ecpInitiatorFields(doc, editable) {
+  const dis = editable ? "" : "disabled";
+  const cls = doc?.classification || "";
+  return `
+    <label class="field"><span>Номер ECP</span>
+      <input id="ecpNumber" class="input" ${dis} maxlength="64" value="${esc(doc?.number || "")}" placeholder="Например ECP-2026-0002" /></label>
+    <label class="field"><span>Проект</span>
+      <input id="ecpProject" class="input" ${dis} value="${esc(doc?.project_name || "")}" /></label>
+    <div class="pr-meta-grid">
+      <label class="field"><span>Изделие</span>
+        <input id="ecpProduct" class="input" ${dis} value="${esc(doc?.product || "")}" /></label>
+      <label class="field"><span>Деталь</span>
+        <input id="ecpComponent" class="input" ${dis} value="${esc(doc?.component || "")}" /></label>
+      <label class="field"><span>Чертёж</span>
+        <input id="ecpDrawing" class="input" ${dis} value="${esc(doc?.drawing || "")}" /></label>
+      <label class="field"><span>Узел / система</span>
+        <input id="ecpAssembly" class="input" ${dis} value="${esc(doc?.assembly || "")}" /></label>
+    </div>
+    <fieldset class="field" style="border:0;padding:0">
+      <span>Класс</span>
+      <label style="margin-right:12px"><input type="radio" name="ecpClass" value="class1" ${cls === "class1" ? "checked" : ""} ${dis} /> Класс 1 — сборка, форма, функция, стоимость, безопасность</label>
+      <label><input type="radio" name="ecpClass" value="class2" ${cls === "class2" ? "checked" : ""} ${dis} /> Класс 2 — прочие изменения</label>
+    </fieldset>
+    <label class="field"><span>Причина</span>
+      <textarea id="ecpReason" class="textarea" rows="3" ${dis}>${esc(doc?.reason || "")}</textarea></label>
+    <label class="field"><span>Предлагаемое изменение</span>
+      <textarea id="ecpProposal" class="textarea" rows="4" ${dis}>${esc(doc?.proposal || "")}</textarea></label>`;
+}
+
+function collectEcpInitiator() {
+  return {
+    number: document.getElementById("ecpNumber")?.value || "",
+    project_name: document.getElementById("ecpProject")?.value || "",
+    product: document.getElementById("ecpProduct")?.value || "",
+    component: document.getElementById("ecpComponent")?.value || "",
+    drawing: document.getElementById("ecpDrawing")?.value || "",
+    assembly: document.getElementById("ecpAssembly")?.value || "",
+    classification: document.querySelector('input[name="ecpClass"]:checked')?.value || "",
+    reason: document.getElementById("ecpReason")?.value || "",
+    proposal: document.getElementById("ecpProposal")?.value || "",
+  };
+}
+
+function ecpYnText(value) {
+  if (value === true) return "Да";
+  if (value === false) return "Нет";
+  return "—";
+}
+
+function ecpSignedBlocks(doc) {
+  const blocks = [];
+  if (doc.quality_signed_at) {
+    blocks.push(`<p><strong>ОТК</strong> · ${esc(doc.quality_user?.short_name || "")}: ${doc.quality_quarantine ? "карантин" : ""}${doc.quality_quarantine && doc.quality_receiving ? ", " : ""}${doc.quality_receiving ? "приёмка" : ""} · кол-во ${esc(doc.quality_qty || "—")}</p>`);
+  }
+  if (doc.warehouse_signed_at) {
+    blocks.push(`<p><strong>Склад</strong> · ${esc(doc.warehouse_user?.short_name || "")}: материал в наличии — ${ecpYnText(doc.warehouse_in_stock)}, кол-во ${esc(doc.warehouse_qty || "—")}</p>`);
+  }
+  if (doc.procurement_signed_at) {
+    blocks.push(`<p><strong>Закуп</strong> · ${esc(doc.procurement_user?.short_name || "")}: заказан — ${ecpYnText(doc.procurement_on_order)}, кол-во ${esc(doc.procurement_qty || "—")}</p>`);
+  }
+  if (doc.pm_signed_at) {
+    blocks.push(`<p><strong>Проектный менеджер</strong> · ${esc(doc.pm_user?.short_name || "")}: разработка ${ecpYnText(doc.pm_development)}, производство ${ecpYnText(doc.pm_production)}, заказ ${ecpYnText(doc.pm_ordering)}. ${esc(doc.pm_comment || "")}</p>`);
+  }
+  if (doc.td_signed_at) {
+    blocks.push(`<p><strong>Технический директор</strong> · ${esc(doc.tech_dir_user?.short_name || "")}: ${doc.td_approved ? "принят" : "не принят"}. ${esc(doc.td_comment || "")}</p>`);
+  }
+  return blocks.join("");
+}
+
+function ecpSignForm(doc) {
+  if (!doc.can_sign) return "";
+  if (doc.current_step === "quality") {
+    return `<div class="card" style="padding:12px;margin-top:12px">
+      <h3 class="card-title" style="margin-top:0">ОТК</h3>
+      <label><input id="ecpQuarantine" type="checkbox" /> Карантин</label>
+      <label style="margin-left:12px"><input id="ecpReceiving" type="checkbox" /> Приёмка</label>
+      <label class="field" style="margin-top:8px"><span>Количество</span><input id="ecpQualityQty" class="input" /></label>
+      <button type="button" class="btn btn-primary" onclick="signEcp('${doc.id}')">Подписать</button>
+    </div>`;
+  }
+  if (doc.current_step === "warehouse") {
+    return `<div class="card" style="padding:12px;margin-top:12px">
+      <h3 class="card-title" style="margin-top:0">Склад</h3>
+      ${ecpYnField("ecpStock", "Материал в наличии", null)}
+      <label class="field"><span>Количество</span><input id="ecpWarehouseQty" class="input" /></label>
+      <button type="button" class="btn btn-primary" onclick="signEcp('${doc.id}')">Подписать</button>
+    </div>`;
+  }
+  if (doc.current_step === "procurement") {
+    return `<div class="card" style="padding:12px;margin-top:12px">
+      <h3 class="card-title" style="margin-top:0">Закуп</h3>
+      ${ecpYnField("ecpOrdered", "Материал заказан", null)}
+      <label class="field"><span>Количество</span><input id="ecpProcQty" class="input" /></label>
+      <button type="button" class="btn btn-primary" onclick="signEcp('${doc.id}')">Подписать</button>
+    </div>`;
+  }
+  if (doc.current_step === "pm") {
+    return `<div class="card" style="padding:12px;margin-top:12px">
+      <h3 class="card-title" style="margin-top:0">Проектный менеджер</h3>
+      ${ecpYnField("ecpDev", "Влияет на разработку", null)}
+      ${ecpYnField("ecpProd", "Влияет на производство", null)}
+      ${ecpYnField("ecpOrder", "Влияет на заказ", null)}
+      <label class="field"><span>Комментарий</span><textarea id="ecpPmComment" class="textarea" rows="2"></textarea></label>
+      <button type="button" class="btn btn-primary" onclick="signEcp('${doc.id}')">Подписать</button>
+    </div>`;
+  }
+  if (doc.current_step === "tech_dir") {
+    return `<div class="card" style="padding:12px;margin-top:12px">
+      <h3 class="card-title" style="margin-top:0">Технический директор</h3>
+      ${ecpYnField("ecpTd", "Принять ECP", null)}
+      <label class="field"><span>Комментарий</span><textarea id="ecpTdComment" class="textarea" rows="2"></textarea></label>
+      <button type="button" class="btn btn-primary" onclick="signEcp('${doc.id}')">Подписать</button>
+    </div>`;
+  }
+  return "";
+}
+
+async function renderEcpBoard() {
+  document.getElementById("pageTitle").textContent = "ECP";
+  document.getElementById("headerActions").innerHTML = currentUser?.can_create_ecp
+    ? `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#ecp/new')">Новый ECP</button>`
+    : "";
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  try {
+    const rows = await api("/api/ecp");
+    document.getElementById("pageContent").innerHTML = rows.length
+      ? `<div class="card" style="padding:0;overflow:auto"><table class="data-table"><thead><tr>
+          <th>Номер</th><th>Проект</th><th>Изделие</th><th>Статус</th>
+        </tr></thead><tbody>
+        ${rows.map((r) => `<tr class="clickable" onclick="navigate('#ecp/${r.id}')">
+          <td>${esc(r.number)}${r.my_pending ? ` <span class="pill pill-warn">ваш шаг</span>` : ""}</td>
+          <td>${esc(r.project_name || "—")}</td>
+          <td>${esc(r.product || "—")}</td>
+          <td>${esc(r.status_label || r.status)}</td>
+        </tr>`).join("")}
+        </tbody></table></div>`
+      : `<div class="empty-state card"><p>ECP пока нет.</p></div>`;
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Нет доступа")}</p></div>`;
+  }
+}
+
+async function renderEcpEditor(ecpId) {
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  const isNew = !ecpId;
+  let doc = null;
+  if (!isNew) {
+    try {
+      doc = await api(`/api/ecp/${ecpId}`);
+    } catch (e) {
+      toast(e.message || "Ошибка", "error");
+      navigate("#ecp");
+      return;
+    }
+  }
+  const editable = isNew || !!doc?.can_edit;
+  document.getElementById("pageTitle").textContent = isNew ? "Новый ECP" : doc.number;
+  document.getElementById("headerActions").innerHTML = `
+    <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#ecp')">← К списку</button>
+    ${doc ? `<button type="button" class="btn btn-secondary btn-sm" onclick="downloadEcpDocx('${doc.id}','${esc(doc.number)}')">Скачать Word</button>` : ""}
+    ${doc?.can_delete ? `<button type="button" class="btn btn-danger btn-sm" onclick="deleteEcp('${doc.id}')">Удалить</button>` : ""}`;
+  document.getElementById("pageContent").innerHTML = `
+    <div class="pr-with-chat">
+    <div class="pr-with-chat-main">
+    <div class="card form-stack" style="padding:16px">
+      ${doc?.ncr_id ? `<p style="margin-top:0"><button type="button" class="btn btn-link btn-sm" onclick="navigate('#ncr/${doc.ncr_id}')">← NCR</button></p>` : ""}
+      ${doc ? `<p class="muted" style="margin-top:0">${esc(doc.status_label || "")}${doc.current_step_label && doc.status.startsWith("await_") ? ` · сейчас: ${esc(doc.current_step_label)}` : ""}</p>` : `<p class="muted" style="margin-top:0">Технолог заполняет изменение. Дальше подписывают ОТК, склад, закуп, проектный менеджер и технический директор.</p>`}
+      ${ecpInitiatorFields(doc, editable)}
+      ${editable ? `<div class="toolbar">
+        <button type="button" class="btn btn-secondary" onclick="saveEcp('${doc?.id || ""}', false)">Сохранить</button>
+        <button type="button" class="btn btn-primary" onclick="saveEcp('${doc?.id || ""}', true)">Отправить на ОТК</button>
+      </div>` : ""}
+      ${doc ? ecpSignedBlocks(doc) : ""}
+      ${doc ? ecpSignForm(doc) : ""}
+    </div>
+    ${doc ? entityHistoryBlockHtml("ecp", doc.id) : ""}
+    </div>
+    ${doc ? entitySideChatHtml("ecp", doc.id, doc.number, "Сообщение по ECP… Enter — отправить") : ""}
+    </div>`;
+  if (doc) {
+    mountEntitySideChat("ecp", doc.id, doc.number);
+    mountEntityHistory("ecp", doc.id);
+  }
+}
+
+async function saveEcp(ecpId, submit) {
+  const body = collectEcpInitiator();
+  try {
+    const doc = ecpId
+      ? await api(`/api/ecp/${ecpId}`, { method: "PATCH", body: JSON.stringify(body) })
+      : await api("/api/ecp", { method: "POST", body: JSON.stringify(body) });
+    if (submit) {
+      await api(`/api/ecp/${doc.id}/submit`, { method: "POST" });
+      toast("ECP отправлен на ОТК", "success");
+    } else {
+      toast("Сохранено", "success");
+    }
+    navigate(`#ecp/${doc.id}`);
+    if (!submit && ecpId) renderEcpEditor(doc.id);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function signEcp(ecpId) {
+  const doc = await api(`/api/ecp/${ecpId}`).catch(() => null);
+  const step = doc?.current_step;
+  const body = {};
+  if (step === "quality") {
+    body.quality_quarantine = !!document.getElementById("ecpQuarantine")?.checked;
+    body.quality_receiving = !!document.getElementById("ecpReceiving")?.checked;
+    body.quality_qty = document.getElementById("ecpQualityQty")?.value || "";
+  } else if (step === "warehouse") {
+    body.warehouse_in_stock = ecpRadioValue("ecpStock");
+    body.warehouse_qty = document.getElementById("ecpWarehouseQty")?.value || "";
+  } else if (step === "procurement") {
+    body.procurement_on_order = ecpRadioValue("ecpOrdered");
+    body.procurement_qty = document.getElementById("ecpProcQty")?.value || "";
+  } else if (step === "pm") {
+    body.pm_development = ecpRadioValue("ecpDev");
+    body.pm_production = ecpRadioValue("ecpProd");
+    body.pm_ordering = ecpRadioValue("ecpOrder");
+    body.pm_comment = document.getElementById("ecpPmComment")?.value || "";
+  } else if (step === "tech_dir") {
+    body.td_approved = ecpRadioValue("ecpTd");
+    body.td_comment = document.getElementById("ecpTdComment")?.value || "";
+  }
+  try {
+    await api(`/api/ecp/${ecpId}/sign`, { method: "POST", body: JSON.stringify(body) });
+    toast("Подпись сохранена", "success");
+    renderEcpEditor(ecpId);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function deleteEcp(ecpId) {
+  if (!await confirmModal("Удалить черновик ECP?", "Удалить", true)) return;
+  try {
+    await api(`/api/ecp/${ecpId}`, { method: "DELETE" });
+    toast("Удалено", "success");
+    navigate("#ecp");
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function downloadEcpDocx(ecpId, number) {
+  try {
+    await downloadBlob(`/api/ecp/${ecpId}/export.docx`, `${number || "ECP"}.docx`);
+  } catch (e) {
+    toast(e.message || "Не удалось скачать", "error");
+  }
+}
+
+const DEVCON_FLAGS = [
+  ["affect_safety", "Безопасность продукта"],
+  ["affect_maintain", "Ремонтопригодность"],
+  ["affect_reliability", "Надёжность"],
+  ["affect_schedule", "График"],
+  ["affect_spec", "Спецификация продукта"],
+  ["affect_form", "Форма, установка и функция"],
+  ["affect_cost", "Цена"],
+  ["affect_interchange", "Взаимозаменяемость"],
+  ["affect_strength", "Прочность"],
+  ["source_design", "Источник: конструкция"],
+  ["source_production", "Источник: производство"],
+  ["source_supplier", "Источник: поставщик"],
+  ["source_client", "Источник: клиент контракта"],
+  ["impl_rework", "Если не одобрят: время переработки"],
+  ["impl_material", "Если не одобрят: цена материала"],
+  ["rework_required", "Нужна доработка / отчёт"],
+  ["special_procedure", "Специальная процедура"],
+];
+
+function devconYn(name, label, value, dis) {
+  const yes = value === "yes" ? "checked" : "";
+  const no = value === "no" ? "checked" : "";
+  return `<fieldset class="field" style="border:0;padding:0;margin:0 0 8px">
+    <span>${esc(label)}</span>
+    <label style="margin-right:10px"><input type="radio" name="${name}" value="yes" ${yes} ${dis} /> Да</label>
+    <label><input type="radio" name="${name}" value="no" ${no} ${dis} /> Нет</label>
+  </fieldset>`;
+}
+
+function devconYnValue(name) {
+  const el = document.querySelector(`input[name="${name}"]:checked`);
+  return el ? el.value : "";
+}
+
+function devconFields(doc, editable) {
+  const dis = editable ? "" : "disabled";
+  const f = doc?.flags || {};
+  const priority = doc?.priority || "";
+  const cls = doc?.classification || "";
+  return `
+    <div class="pr-meta-grid">
+      <label class="field"><span>Проект</span><input id="dcProject" class="input" ${dis} value="${esc(doc?.project_name || "")}" /></label>
+      <label class="field"><span>Ревизия бланка</span><input id="dcRev" class="input" ${dis} maxlength="32" value="${esc(doc?.form_rev || "A")}" /></label>
+      <label class="field"><span>№ ПНС / NCR</span><input id="dcNcr" class="input" ${dis} value="${esc(doc?.ncr_number || "")}" /></label>
+      <label class="field"><span>№ контракта <span class="muted">(необязательно)</span></span><input id="dcContract" class="input" ${dis} value="${esc(doc?.contract_no || "")}" /></label>
+    </div>
+    <fieldset class="field" style="border:0;padding:0">
+      <span>Приоритет</span>
+      <label style="margin-right:12px"><input type="radio" name="dcPriority" value="urgent" ${priority === "urgent" ? "checked" : ""} ${dis} /> Срочно</label>
+      <label><input type="radio" name="dcPriority" value="routine" ${priority === "routine" ? "checked" : ""} ${dis} /> Текущее</label>
+    </fieldset>
+    <div class="pr-meta-grid">
+      <label class="field"><span>Номер чертежа / спецификации</span><input id="dcDrawing" class="input" ${dis} value="${esc(doc?.drawing_no || "")}" /></label>
+      <label class="field"><span>Второй чертёж / спецификация</span><input id="dcDrawing2" class="input" ${dis} value="${esc(doc?.drawing_no_2 || "")}" /></label>
+      <label class="field"><span>Ревизия чертежа</span><input id="dcDrawingRev" class="input" ${dis} value="${esc(doc?.revision || "")}" /></label>
+      <label class="field"><span>Поставщик <span class="muted">(необязательно)</span></span><input id="dcSupplier" class="input" ${dis} value="${esc(doc?.supplier || "")}" /></label>
+      <label class="field"><span>№ заказа</span><input id="dcOrder" class="input" ${dis} value="${esc(doc?.order_no || "")}" /></label>
+      <label class="field"><span>Количество</span><input id="dcQty" class="input" ${dis} value="${esc(doc?.quantity || "")}" /></label>
+      <label class="field"><span>Номер детали</span><input id="dcPart" class="input" ${dis} value="${esc(doc?.part_no || "")}" /></label>
+      <label class="field"><span>№ партии</span><input id="dcBatch" class="input" ${dis} value="${esc(doc?.batch_no || "")}" /></label>
+    </div>
+    <label class="field"><span>Описание детали</span><textarea id="dcPartDesc" class="textarea" rows="2" ${dis}>${esc(doc?.part_description || "")}</textarea></label>
+    <label class="field"><span>Причина запроса / что отклоняется</span><textarea id="dcReason" class="textarea" rows="4" ${dis}>${esc(doc?.reason || "")}</textarea></label>
+    <h3 style="margin:12px 0 6px;font-size:15px">На что повлияет одобрение</h3>
+    <div class="pr-meta-grid">
+      ${DEVCON_FLAGS.slice(0, 9).map(([key, label]) => devconYn("dc_" + key, label, f[key] || "", dis)).join("")}
+    </div>
+    <label class="field"><span>Справочные документы</span><textarea id="dcRefs" class="textarea" rows="2" ${dis}>${esc(doc?.reference_docs || "")}</textarea></label>
+    <h3 style="margin:12px 0 6px;font-size:15px">Где обнаружено отклонение</h3>
+    <div class="pr-meta-grid">
+      ${DEVCON_FLAGS.slice(9, 13).map(([key, label]) => devconYn("dc_" + key, label, f[key] || "", dis)).join("")}
+    </div>
+    <fieldset class="field" style="border:0;padding:0">
+      <span>Класс</span>
+      <label style="display:block;margin:4px 0"><input type="radio" name="dcClass" value="class1" ${cls === "class1" ? "checked" : ""} ${dis} /> Класс 1 — прочие допуски, без согласования с клиентом</label>
+      <label style="display:block"><input type="radio" name="dcClass" value="class2" ${cls === "class2" ? "checked" : ""} ${dis} /> Класс 2 — форма, функция, стоимость или безопасность, согласование с клиентом</label>
+    </fieldset>
+    <h3 style="margin:12px 0 6px;font-size:15px">Если допуск не одобрят</h3>
+    <div class="pr-meta-grid">
+      ${DEVCON_FLAGS.slice(13).map(([key, label]) => devconYn("dc_" + key, label, f[key] || "", dis)).join("")}
+    </div>
+    <div class="pr-meta-grid">
+      <label class="field"><span>Плановая дата доработки</span><input id="dcReworkDate" class="input" ${dis} value="${esc(doc?.rework_planned_date || "")}" placeholder="ДД.ММ.ГГГГ" /></label>
+      <label class="field"><span>Серийный номер на доработку</span><input id="dcSerial" class="input" ${dis} value="${esc(doc?.rework_serial || "")}" /></label>
+      <label class="field"><span>Номер процедуры</span><input id="dcProcedure" class="input" ${dis} value="${esc(doc?.procedure_doc_no || "")}" /></label>
+      <label class="field"><span>Ссылка на модернизацию</span><input id="dcRetrofit" class="input" ${dis} value="${esc(doc?.retrofit_ref || "")}" /></label>
+    </div>
+    <label class="field"><span>Ещё справочные документы</span><textarea id="dcRefs2" class="textarea" rows="2" ${dis}>${esc(doc?.reference_docs_2 || "")}</textarea></label>
+    <label class="field"><span>Что сделать, чтобы отклонение не повторилось</span><textarea id="dcPrevent" class="textarea" rows="3" ${dis}>${esc(doc?.preventive_action || "")}</textarea></label>
+    <p class="muted">Отчёты контроля и эскизы приложите в чат справа. Замечание конструктора заполняет инженер-конструктор на своём шаге.</p>`;
+}
+
+function collectDevcon() {
+  const flags = {};
+  DEVCON_FLAGS.forEach(([key]) => { flags[key] = devconYnValue("dc_" + key); });
+  const priority = document.querySelector('input[name="dcPriority"]:checked')?.value || "";
+  const classification = document.querySelector('input[name="dcClass"]:checked')?.value || "";
+  return {
+    project_name: document.getElementById("dcProject")?.value || "",
+    form_rev: document.getElementById("dcRev")?.value || "A",
+    priority,
+    ncr_number: document.getElementById("dcNcr")?.value || "",
+    contract_no: document.getElementById("dcContract")?.value || "",
+    drawing_no: document.getElementById("dcDrawing")?.value || "",
+    drawing_no_2: document.getElementById("dcDrawing2")?.value || "",
+    revision: document.getElementById("dcDrawingRev")?.value || "",
+    supplier: document.getElementById("dcSupplier")?.value || "",
+    order_no: document.getElementById("dcOrder")?.value || "",
+    quantity: document.getElementById("dcQty")?.value || "",
+    part_no: document.getElementById("dcPart")?.value || "",
+    batch_no: document.getElementById("dcBatch")?.value || "",
+    part_description: document.getElementById("dcPartDesc")?.value || "",
+    reason: document.getElementById("dcReason")?.value || "",
+    classification,
+    flags,
+    reference_docs: document.getElementById("dcRefs")?.value || "",
+    reference_docs_2: document.getElementById("dcRefs2")?.value || "",
+    preventive_action: document.getElementById("dcPrevent")?.value || "",
+    rework_planned_date: document.getElementById("dcReworkDate")?.value || "",
+    rework_serial: document.getElementById("dcSerial")?.value || "",
+    procedure_doc_no: document.getElementById("dcProcedure")?.value || "",
+    retrofit_ref: document.getElementById("dcRetrofit")?.value || "",
+  };
+}
+
+function devconRouteHtml(doc) {
+  if (!doc?.steps?.length) return "";
+  const rows = doc.steps.map((s) => {
+    const who = s.user?.short_name || s.user?.display_name || "—";
+    const decision = s.decision === "approved" ? "Согласовано" : s.decision === "rejected" ? "Отклонено" : (s.is_current ? "сейчас" : "ожидает");
+    const when = s.signed_at ? formatDocDate(s.signed_at) : "";
+    return `<tr><td>${esc(s.title)}</td><td>${esc(who)}</td><td>${esc(decision)}</td><td>${esc(when)}</td><td>${esc(s.comment || "")}</td></tr>`;
+  }).join("");
+  return `<h3 style="margin:16px 0 8px;font-size:15px">Согласование</h3>
+    <div style="overflow:auto"><table class="data-table"><thead><tr><th>Кто</th><th>Имя</th><th>Решение</th><th>Дата</th><th>Комментарий</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function devconSignForm(doc) {
+  const step = (doc?.steps || []).find((s) => s.can_sign);
+  if (!step) return "";
+  const design = step.step === "design"
+    ? `<label class="field"><span>Замечание инженера-конструктора</span><textarea id="dcDesignComments" class="textarea" rows="3">${esc(doc.design_comments || "")}</textarea></label>`
+    : "";
+  return `<div class="card" style="margin-top:12px;padding:12px">
+    <strong>Ваш шаг: ${esc(step.title)}</strong>
+    <fieldset class="field" style="border:0;padding:8px 0">
+      <label style="margin-right:12px"><input type="radio" name="dcDecision" value="approved" checked /> Согласовать</label>
+      <label><input type="radio" name="dcDecision" value="rejected" /> Отклонить</label>
+    </fieldset>
+    ${design}
+    <label class="field"><span>Комментарий</span><textarea id="dcSignComment" class="textarea" rows="2"></textarea></label>
+    <button type="button" class="btn btn-primary" onclick="signDevcon('${doc.id}')">Подписать</button>
+  </div>`;
+}
+
+function taStatusBadge(status) {
+  const map = {
+    draft: "pill",
+    await_parallel: "pill pill-warn",
+    await_warehouse: "pill pill-warn",
+    closed: "pill pill-ok",
+  };
+  return `<span class="${map[status] || "pill"}">${esc(STATUS_LABELS_TA[status] || status)}</span>`;
+}
+
+const STATUS_LABELS_TA = {
+  draft: "Черновик",
+  await_parallel: "Цех + ОТК",
+  await_warehouse: "Склад",
+  closed: "Закрыт",
+};
+
+function taBoardFiltersFromSession() {
+  try {
+    return JSON.parse(sessionStorage.getItem("taBoardFilters") || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+
+function saveTaBoardFilters(f) {
+  sessionStorage.setItem("taBoardFilters", JSON.stringify(f || {}));
+}
+
+function readTaBoardFilters() {
+  return {
+    q: (document.getElementById("taFilterQ")?.value || "").trim(),
+    dateFrom: document.getElementById("taFilterDateFrom")?.value || "",
+    dateTo: document.getElementById("taFilterDateTo")?.value || "",
+    status: document.getElementById("taFilterStatus")?.value || "",
+  };
+}
+
+function taMatchesFilters(r, f) {
+  const date = (r.form_date || "").slice(0, 10);
+  if (f.dateFrom && (!date || date < f.dateFrom)) return false;
+  if (f.dateTo && (!date || date > f.dateTo)) return false;
+  if (f.status && r.status !== f.status) return false;
+  const q = (f.q || "").toLowerCase().trim();
+  if (!q) return true;
+  const blob = taSearchBlob(r);
+  // несколько слов — все должны найтись
+  return q.split(/\s+/).filter(Boolean).every((tok) => blob.includes(tok));
+}
+
+function taBoardCard(r) {
+  return {
+    kind: "ta",
+    id: r.id,
+    number: r.number,
+    title: `Акт ${r.number}`,
+    status: r.status,
+    status_label: r.status_label,
+    my_pending: r.my_pending,
+    my_pending_step: r.my_pending_step,
+    initiator_name: (r.creator || {}).short_name || (r.creator || {}).display_name || "",
+    updated_at: r.updated_at,
+    form_date: r.form_date,
+    total_qty: r.total_qty,
+    creator: r.creator,
+    workshop_user: r.workshop_user,
+    lines: r.lines || [],
+    approvals: r.approvals || [],
+  };
+}
+
+function taBoardTableHtml(items) {
+  if (!items.length) {
+    return `<div class="empty-state card" style="margin-top:8px"><p class="muted">Нет актов по текущим фильтрам.</p></div>`;
+  }
+  return `<div class="card" style="padding:0;overflow:auto;margin-top:8px">
+    <table class="data-table" id="taBoardTable">
+      <thead><tr>
+        <th>Номер</th><th>Дата</th><th>Техник</th><th>Проект</th><th>Товары / PN</th><th>Кол-во</th><th>Статус</th><th>Шаг</th><th>Обновлён</th>
+      </tr></thead>
+      <tbody>
+        ${items.map((r) => {
+          const tech = (r.creator || {}).short_name || (r.creator || {}).display_name || "—";
+          const projects = [...new Set((r.lines || []).map((ln) => (ln.project || "").trim()).filter(Boolean))];
+          const goods = (r.lines || [])
+            .map((ln) => [ln.description, ln.part_number].filter(Boolean).join(" / "))
+            .filter(Boolean)
+            .slice(0, 3);
+          const more = (r.lines || []).length > 3 ? ` (+${(r.lines || []).length - 3})` : "";
+          const step = r.my_pending
+            ? `<span class="pill pill-warn">${esc(r.my_pending_step || "ваш шаг")}</span>`
+            : `<span class="muted">—</span>`;
+          return `<tr class="clickable" role="link" tabindex="0"
+              data-search="${esc(taSearchBlob(r))}"
+              data-date="${esc((r.form_date || "").slice(0, 10))}"
+              data-status="${esc(r.status || "")}"
+              onclick="navigate('#ta/${r.id}')"
+              onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();navigate('#ta/${r.id}')}">
+            <td><strong>${esc(r.number)}</strong></td>
+            <td>${esc((r.form_date || "").slice(0, 10) || "—")}</td>
+            <td>${esc(tech)}</td>
+            <td>${esc(projects.join(", ") || "—")}</td>
+            <td title="${esc((r.lines || []).map((ln) => [ln.description, ln.part_number, ln.serial_number].filter(Boolean).join(" · ")).join("\n"))}">${esc(goods.join("; ") || "—")}${esc(more)}</td>
+            <td>${r.total_qty != null ? esc(String(r.total_qty)) : "—"}</td>
+            <td>${taStatusBadge(r.status)} <span class="muted">${esc(r.status_label || "")}</span></td>
+            <td>${step}</td>
+            <td class="muted">${r.updated_at ? esc(formatDocDate(r.updated_at)) : "—"}</td>
+          </tr>`;
+        }).join("")}
+      </tbody>
+    </table>
+  </div>`;
+}
+
+function paintTaBoardFiltered() {
+  const all = window._taBoardItems || [];
+  const canCreate = !!currentUser?.can_create_ta;
+  const f = readTaBoardFilters();
+  saveTaBoardFilters(f);
+  const filtered = all.filter((r) => taMatchesFilters(r, f));
+  const cards = filtered.map(taBoardCard);
+  const host = document.getElementById("taBoardBody");
+  if (!host) return;
+  if (!all.length) {
+    host.innerHTML = `<div class="empty-state card"><p>Актов пока нет.${canCreate ? " Создайте первый." : ""}</p>
+      ${canCreate ? `<button type="button" class="btn btn-primary" onclick="navigate('#ta/new')">+ Новый акт</button>` : ""}</div>`;
+    return;
+  }
+  host.innerHTML = `
+    <p class="muted" style="margin:0 0 10px">Показано <strong>${filtered.length}</strong> из ${all.length}. Поиск ищет по номеру, дате, технику, проекту, описанию, PN, серийникам, комментариям и согласующим.</p>
+    ${stageKanbanHtml(cards, TA_KANBAN_COLS, taInboxCard)}
+    <h3 class="card-title" style="margin:18px 0 8px">Все акты</h3>
+    ${taBoardTableHtml(filtered)}`;
+}
+
+function filterTaBoard() {
+  paintTaBoardFiltered();
+}
+
+function clearTaBoardFilters() {
+  const q = document.getElementById("taFilterQ");
+  const df = document.getElementById("taFilterDateFrom");
+  const dt = document.getElementById("taFilterDateTo");
+  const st = document.getElementById("taFilterStatus");
+  if (q) q.value = "";
+  if (df) df.value = "";
+  if (dt) dt.value = "";
+  if (st) st.value = "";
+  saveTaBoardFilters({});
+  paintTaBoardFiltered();
+}
+
+async function renderTaBoard() {
+  document.getElementById("pageTitle").textContent = "Акт приёма-передачи";
+  document.getElementById("headerActions").innerHTML = "";
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  try {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+      renderNav();
+    } catch (_e) { /* ignore */ }
+    const canCreate = !!currentUser?.can_create_ta;
+    document.getElementById("headerActions").innerHTML = `
+      <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#forms')">← Формы</button>
+      ${canCreate ? `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#ta/new')">+ Новый акт</button>` : ""}`;
+    if (!canAccessTaNav()) {
+      document.getElementById("pageContent").innerHTML = `<div class="card"><h3>Нет доступа</h3>
+        <p class="muted">Акты приёма-передачи доступны технику, нач. цеха, ОТК, складу, а также руководству и админу.</p></div>`;
+      return;
+    }
+    const data = await api("/api/ta");
+    window._taBoardItems = data.items || [];
+    const saved = taBoardFiltersFromSession();
+    const statusOpts = Object.entries(STATUS_LABELS_TA)
+      .map(([k, l]) => `<option value="${esc(k)}"${saved.status === k ? " selected" : ""}>${esc(l)}</option>`)
+      .join("");
+    document.getElementById("pageContent").innerHTML = `
+      <div class="card" style="padding:12px 14px;margin-bottom:12px">
+        <div class="toolbar" style="gap:10px;flex-wrap:wrap;align-items:flex-end">
+          <label class="field compact" style="flex:1 1 220px;min-width:180px">
+            <span>Поиск</span>
+            <input id="taFilterQ" class="input" type="search" placeholder="Проект, PN, название, техник, серийник…"
+              value="${esc(saved.q || "")}" oninput="filterTaBoard()" />
+          </label>
+          <label class="field compact">
+            <span>Дата с</span>
+            <input id="taFilterDateFrom" class="input" type="date" value="${esc(saved.dateFrom || "")}" onchange="filterTaBoard()" />
+          </label>
+          <label class="field compact">
+            <span>Дата по</span>
+            <input id="taFilterDateTo" class="input" type="date" value="${esc(saved.dateTo || "")}" onchange="filterTaBoard()" />
+          </label>
+          <label class="field compact">
+            <span>Статус</span>
+            <select id="taFilterStatus" class="select" onchange="filterTaBoard()">
+              <option value="">Все</option>
+              ${statusOpts}
+            </select>
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="clearTaBoardFilters()">Сбросить</button>
+        </div>
+      </div>
+      <div id="taBoardBody"></div>`;
+    paintTaBoardFiltered();
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Нет доступа")}</p></div>`;
+  }
+}
+
+function taLineRowHtml(ln, idx, canEdit) {
+  const id = ln.id || `new-${idx}`;
+  const placeholders = { description: "Из списка или новое", part_number: "№ из списка" };
+  const f = (key, val, style = "") => canEdit
+    ? `<input class="input ta-line" data-f="${key}" autocomplete="off" placeholder="${esc(placeholders[key] || "")}" ${style ? `style="${style}"` : ""} value="${esc(val || "")}" />`
+    : esc(val || "—");
+  const serialCell = canEdit
+    ? `<textarea class="input ta-line ta-serial input-autosize" data-f="serial_number" rows="2" placeholder="Серийные номера">${esc(ln.serial_number || "")}</textarea>`
+    : `<div class="ta-serial-view">${esc(ln.serial_number || "—")}</div>`;
+  return `<tr data-line-id="${esc(id)}">
+    <td>${idx + 1}</td>
+    <td>${f("description", ln.description)}</td>
+    <td>${f("part_number", ln.part_number)}</td>
+    <td>${f("comments", ln.comments)}</td>
+    <td>${f("qty", ln.qty, "width:70px")}</td>
+    <td>${f("project", ln.project)}</td>
+    <td class="ta-serial-cell">${serialCell}</td>
+    <td>${canEdit ? `<button type="button" class="btn btn-link btn-sm" onclick="this.closest('tr').remove();reindexTaLines()">×</button>` : ""}</td>
+  </tr>`;
+}
+
+function reindexTaLines() {
+  [...document.querySelectorAll("#taLinesBody tr")].forEach((tr, i) => {
+    if (tr.cells[0]) tr.cells[0].textContent = String(i + 1);
+  });
+}
+
+function collectTaLines() {
+  return [...document.querySelectorAll("#taLinesBody tr")].map((tr) => {
+    const body = {};
+    tr.querySelectorAll(".ta-line").forEach((el) => {
+      body[el.getAttribute("data-f")] = el.value;
+    });
+    return body;
+  });
+}
+
+function collectTaHeader() {
+  return {
+    form_date: document.getElementById("taFormDate")?.value || "",
+    lines: collectTaLines(),
+  };
+}
+
+async function renderTaEditor(docId) {
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  try {
+    let doc = null;
+    if (docId) {
+      doc = await api(`/api/ta/${docId}`);
+    } else {
+      document.getElementById("pageTitle").textContent = "Новый акт";
+      document.getElementById("headerActions").innerHTML =
+        `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#ta')">← К списку</button>`;
+      document.getElementById("pageContent").innerHTML = `
+        <div class="card form-stack" style="padding:16px">
+          <h2 style="margin-top:0">Акт приёма-передачи</h2>
+          <p class="muted" style="margin:0 0 12px">Можно заполнить частично и <strong>сохранить черновик</strong> — потом открыть из списка «Черновики» и добить, затем отправить на согласование.</p>
+          <label class="field"><span>Дата</span>
+            <input class="input" id="taFormDate" type="date" value="${esc(localDateValue(new Date()))}" /></label>
+          <h3 class="card-title">Таблица (Приложение №1)</h3>
+          <div class="ta-lines-wrap" style="overflow:auto">
+            <table class="data-table ta-lines-table">
+              <thead><tr>
+                <th>№</th><th>Description</th><th>Part Number</th><th>Comments</th><th>Qty</th><th>Project</th><th>Serial number</th><th></th>
+              </tr></thead>
+              <tbody id="taLinesBody">${taLineRowHtml({}, 0, true)}</tbody>
+            </table>
+          </div>
+          <div class="toolbar" style="gap:8px;margin-top:8px;flex-wrap:wrap">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="addTaLineRow()">+ Строка</button>
+            <button type="button" class="btn btn-primary" onclick="saveTaCreate()">Сохранить черновик</button>
+          </div>
+        </div>`;
+      bindAutosizeFields(document.getElementById("pageContent"));
+      return;
+    }
+    window._taDoc = doc;
+    paintTaDetail(doc);
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p>
+      <button type="button" class="btn btn-secondary" onclick="navigate('#ta')">← Назад</button></div>`;
+  }
+}
+
+function addTaLineRow() {
+  const tbody = document.getElementById("taLinesBody");
+  if (!tbody) return;
+  const idx = tbody.querySelectorAll("tr").length;
+  tbody.insertAdjacentHTML("beforeend", taLineRowHtml({}, idx, true));
+  bindAutosizeFields(tbody.lastElementChild || tbody);
+}
+
+async function saveTaCreate() {
+  try {
+    const body = collectTaHeader();
+    const doc = await api("/api/ta", { method: "POST", body: JSON.stringify(body) });
+    toast("Черновик сохранён — можно добить позже", "success");
+    navigate(`#ta/${doc.id}`);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function downloadTaFile(id, kind, number) {
+  const ext = kind === "xlsx" ? "xlsx" : "docx";
+  const label = kind === "xlsx" ? "приложение" : "акт";
+  try {
+    await downloadBlob(`/api/ta/${id}/export.${ext}`, `${number || "АКТ"}-${label}.${ext}`);
+  } catch (e) {
+    toast(e.message || "Не удалось скачать", "error");
+  }
+}
+
+function paintTaDetail(doc) {
+  document.getElementById("pageTitle").textContent = doc.number;
+  document.getElementById("headerActions").innerHTML = `
+    <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#ta')">← К списку</button>
+    <button type="button" class="btn btn-secondary btn-sm" title="Документ акта" onclick="downloadTaFile('${doc.id}','docx','${esc(doc.number)}')">Word — акт</button>
+    <button type="button" class="btn btn-secondary btn-sm" title="Приложение №1 (таблица)" onclick="downloadTaFile('${doc.id}','xlsx','${esc(doc.number)}')">Excel — приложение</button>`;
+  const canEdit = !!doc.can_edit;
+  const linesHtml = (doc.lines || []).map((ln, i) => taLineRowHtml(ln, i, canEdit)).join("")
+    || (canEdit ? taLineRowHtml({}, 0, true) : `<tr><td colspan="8" class="muted">Нет строк</td></tr>`);
+  const approvalsHtml = (doc.approvals || []).length
+    ? `<div class="card" style="padding:16px;margin-top:12px">
+        <h3 class="card-title">Согласование</h3>
+        <ul style="padding-left:18px;line-height:1.8">
+          ${(doc.approvals || []).map((a) => {
+            const person = a.user?.short_name || a.user?.display_name || "—";
+            const st = a.status === "approved" ? "✓" : a.status === "claimed" ? "… взято" : a.status === "revision" ? "↩" : "…";
+            return `<li><strong>${esc(a.role_label)}</strong>: ${a.status === "approved" ? sigMarkHtml(person, true) : esc(person)}
+              · ${st} ${esc(a.status)}
+              ${a.decided_at ? ` · ${formatDocDate(a.decided_at)}` : ""}
+              ${a.comment ? ` · ${esc(a.comment)}` : ""}</li>`;
+          }).join("")}
+        </ul>
+      </div>`
+    : "";
+  const actions = [];
+  if (canEdit) {
+    actions.push(`<button type="button" class="btn btn-secondary btn-sm" onclick="addTaLineRow()">+ Строка</button>`);
+    actions.push(`<button type="button" class="btn btn-secondary" onclick="saveTaDetail('${doc.id}')">${doc.status === "draft" ? "Сохранить черновик" : "Сохранить"}</button>`);
+    if (doc.can_submit) actions.push(`<button type="button" class="btn btn-primary" onclick="submitTa('${doc.id}')">На согласование</button>`);
+  }
+  if (doc.can_delete || (doc.status === "draft" && doc.creator?.id && doc.creator.id === currentUser?.id)) {
+    const deleteLabel = doc.status === "draft" ? "Удалить черновик" : "Удалить";
+    actions.push(`<button type="button" class="btn btn-danger btn-sm" onclick="deleteTa('${doc.id}','${esc(doc.number)}','${esc(doc.status)}')">${deleteLabel}</button>`);
+  }
+  if (doc.can_approve_workshop) {
+    actions.push(`<button type="button" class="btn btn-primary" onclick="approveTa('${doc.id}','workshop')">Согласовать (нач. цеха)</button>`);
+  }
+  if (doc.can_claim_otk) {
+    actions.push(`<button type="button" class="btn btn-secondary" onclick="claimTa('${doc.id}','otk')">Взять в работу (ОТК)</button>`);
+  }
+  if (doc.can_approve_otk) {
+    actions.push(`<button type="button" class="btn btn-primary" onclick="approveTa('${doc.id}','otk')">Согласовать (ОТК)</button>`);
+  }
+  if (doc.can_approve_warehouse) {
+    actions.push(`<button type="button" class="btn btn-primary" onclick="approveTa('${doc.id}','warehouse')">Согласовать (нач. склада)</button>`);
+  }
+  if (doc.can_revision) {
+    actions.push(`<button type="button" class="btn btn-danger" onclick="reviseTa('${doc.id}')">На доработку</button>`);
+  }
+
+  document.getElementById("pageContent").innerHTML = `
+    <div class="pr-with-chat">
+    <div class="pr-with-chat-main">
+    <div class="card form-stack" style="padding:16px">
+      <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div>
+          <div class="muted">Акт приёма-передачи</div>
+          <h2 style="margin:0">${esc(doc.number)}</h2>
+          <div style="margin-top:6px">${taStatusBadge(doc.status)} <span class="muted">${esc(doc.status_label || "")}</span></div>
+          ${doc.revision_comment ? `<p class="muted" style="color:var(--danger,#b00020)">Возврат: ${esc(doc.revision_comment)}</p>` : ""}
+          ${canEdit ? `<p class="muted" style="margin:8px 0 0">${doc.status === "draft"
+            ? "Черновик: правьте таблицу сколько нужно, жмите «Сохранить черновик». Когда всё готово — «На согласование»."
+            : "Пока никто не согласовал — можно править строки и сохранить. После первой подписи правки закроются."}</p>` : ""}
+        </div>
+        <div class="muted" style="text-align:right;font-size:13px">
+          Техник: ${esc(doc.creator?.short_name || "—")}<br>
+          Всего деталей: <strong>${doc.total_qty || 0}</strong><br>
+          <span style="font-size:12px">Скачать: Word (акт) и Excel (приложение №1) — на любом этапе</span>
+        </div>
+      </div>
+      <label class="field"><span>Дата</span>
+        <input class="input" id="taFormDate" type="date" value="${esc((doc.form_date || "").slice(0, 10))}" ${canEdit ? "" : "disabled"} /></label>
+      <h3 class="card-title">Таблица (Приложение №1)</h3>
+      <div class="ta-lines-wrap" style="overflow:auto">
+        <table class="data-table ta-lines-table">
+          <thead><tr>
+            <th>№</th><th>Description</th><th>Part Number</th><th>Comments</th><th>Qty</th><th>Project</th><th>Serial number</th><th></th>
+          </tr></thead>
+          <tbody id="taLinesBody">${linesHtml}</tbody>
+        </table>
+      </div>
+      ${actions.length ? `<div class="toolbar" style="gap:8px;margin-top:10px;flex-wrap:wrap">${actions.join("")}</div>` : ""}
+    </div>
+    ${approvalsHtml}
+    ${entityHistoryBlockHtml("ta", doc.id)}
+    </div>
+    ${entitySideChatHtml("ta", doc.id, doc.number, "Сообщение по акту… Enter — отправить")}
+    </div>`;
+  mountEntitySideChat("ta", doc.id, doc.number);
+  mountEntityHistory("ta", doc.id);
+  bindAutosizeFields(document.getElementById("pageContent"));
+}
+
+async function saveTaDetail(id) {
+  try {
+    await api(`/api/ta/${id}`, { method: "PATCH", body: JSON.stringify(collectTaHeader()) });
+    toast("Черновик сохранён", "success");
+    renderRoute();
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function deleteTa(id, number, status) {
+  const draft = !status || status === "draft";
+  const question = draft
+    ? `Удалить черновик ${number || ""}?`
+    : `Удалить ${number || "акт"}? Документ исчезнет из списка. Если товар уже пришёл на склад, это количество спишется обратно.`;
+  if (!await confirmModal(question, "Удалить", true)) return;
+  try {
+    await api(`/api/ta/${id}`, { method: "DELETE" });
+    toast(draft ? "Черновик удалён" : "Акт удалён", "success");
+    navigate("#ta");
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function submitTa(id) {
+  try {
+    if (window._taDoc?.can_edit) {
+      await api(`/api/ta/${id}`, { method: "PATCH", body: JSON.stringify(collectTaHeader()) });
+    }
+    await api(`/api/ta/${id}/submit`, { method: "POST", body: "{}" });
+    toast("Отправлено", "success");
+    renderRoute();
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function claimTa(id, role) {
+  try {
+    await api(`/api/ta/${id}/claim`, { method: "POST", body: JSON.stringify({ role }) });
+    toast("Взято в работу", "success");
+    renderRoute();
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function approveTa(id, role) {
+  try {
+    await api(`/api/ta/${id}/approve`, { method: "POST", body: JSON.stringify({ role }) });
+    toast("Согласовано", "success");
+    renderRoute();
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function reviseTa(id) {
+  const comment = prompt("Комментарий для доработки:");
+  if (comment == null) return;
+  if (!String(comment).trim()) return toast("Укажите комментарий", "error");
+  try {
+    await api(`/api/ta/${id}/revise`, { method: "POST", body: JSON.stringify({ comment }) });
+    toast("Возвращено", "success");
+    renderRoute();
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function renderDevconBoard() {
+  document.getElementById("pageTitle").textContent = "DEV-CON";
+  document.getElementById("headerActions").innerHTML = currentUser?.can_create_devcon
+    ? `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#devcon/new')">Новый DEV-CON</button>`
+    : "";
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  try {
+    const rows = await api("/api/devcon");
+    const cards = rows.map((r) => ({
+      ...r,
+      kind: "devcon",
+      title: r.project_name || r.part_description || r.number,
+      initiator_name: r.creator?.short_name || r.creator?.display_name || "",
+    }));
+    document.getElementById("pageContent").innerHTML = rows.length
+      ? stageKanbanHtml(cards, DEVCON_KANBAN_COLS, devconInboxCard)
+      : `<div class="empty-state card"><p>Бланков допуска пока нет.</p></div>`;
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Нет доступа")}</p></div>`;
+  }
+}
+
+async function renderDevconEditor(docId) {
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  const isNew = !docId;
+  let doc = null;
+  if (!isNew) {
+    try {
+      doc = await api(`/api/devcon/${docId}`);
+    } catch (e) {
+      toast(e.message || "Ошибка", "error");
+      navigate("#devcon");
+      return;
+    }
+  }
+  const editable = isNew || !!doc?.can_edit;
+  document.getElementById("pageTitle").textContent = isNew ? "Новый DEV-CON" : doc.number;
+  document.getElementById("headerActions").innerHTML = `
+    <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#devcon')">← К списку</button>
+    ${doc ? `<button type="button" class="btn btn-secondary btn-sm" onclick="downloadDevconDocx('${doc.id}','${esc(doc.number)}')">Скачать Word</button>` : ""}
+    ${doc?.can_return_to_draft ? `<button type="button" class="btn btn-secondary btn-sm" onclick="returnDevconToDraft('${doc.id}')">Вернуть технологу</button>` : ""}
+    ${doc?.can_delete ? `<button type="button" class="btn btn-danger btn-sm" onclick="deleteDevcon('${doc.id}')">Удалить</button>` : ""}`;
+  document.getElementById("pageContent").innerHTML = `
+    <div class="pr-with-chat">
+    <div class="pr-with-chat-main">
+    <div class="card form-stack" style="padding:16px">
+      ${doc?.ncr_id ? `<p style="margin-top:0"><button type="button" class="btn btn-link btn-sm" onclick="navigate('#ncr/${doc.ncr_id}')">← NCR ${esc(doc.ncr_number || "")}</button></p>` : ""}
+      ${doc ? `<p class="muted" style="margin-top:0">${esc(doc.number)} · ${esc(doc.status_label || "")}${doc.current_step_label ? ` · сейчас: ${esc(doc.current_step_label)}` : ""}</p>` : `<p class="muted" style="margin-top:0">Инженер-технолог заполняет бланк допуска или отклонения. Дальше его подписывают по маршруту на бланке. Номер выдаётся автоматически.</p>`}
+      ${doc && !editable && doc.design_comments ? `<label class="field"><span>Замечание конструктора</span><textarea class="textarea" rows="3" disabled>${esc(doc.design_comments)}</textarea></label>` : ""}
+      ${devconFields(doc, editable)}
+      ${editable ? `<div class="toolbar">
+        <button type="button" class="btn btn-secondary" onclick="saveDevcon('${doc?.id || ""}', false)">Сохранить</button>
+        <button type="button" class="btn btn-primary" onclick="saveDevcon('${doc?.id || ""}', true)">Отправить на согласование</button>
+      </div>` : ""}
+      ${doc?.can_return_to_draft && !editable ? `<div class="toolbar" style="margin-top:8px">
+        <button type="button" class="btn btn-secondary" onclick="returnDevconToDraft('${doc.id}')">Вернуть технологу (данные сохранятся)</button>
+      </div>` : ""}
+      ${doc ? devconRouteHtml(doc) : ""}
+      ${doc ? devconSignForm(doc) : ""}
+    </div>
+    ${doc ? entityHistoryBlockHtml("devcon", doc.id) : ""}
+    </div>
+    ${doc ? entitySideChatHtml("devcon", doc.id, doc.number, "Сообщение по DEV-CON… Enter — отправить") : ""}
+    </div>`;
+  if (doc) {
+    mountEntitySideChat("devcon", doc.id, doc.number);
+    mountEntityHistory("devcon", doc.id);
+  }
+}
+
+async function saveDevcon(docId, submit) {
+  const body = collectDevcon();
+  try {
+    const doc = docId
+      ? await api(`/api/devcon/${docId}`, { method: "PATCH", body: JSON.stringify(body) })
+      : await api("/api/devcon", { method: "POST", body: JSON.stringify(body) });
+    if (submit) {
+      await api(`/api/devcon/${doc.id}/submit`, { method: "POST" });
+      toast("DEV-CON отправлен на согласование", "success");
+    } else {
+      toast("Сохранено", "success");
+    }
+    navigate(`#devcon/${doc.id}`);
+    renderDevconEditor(doc.id);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function signDevcon(docId) {
+  const decision = document.querySelector('input[name="dcDecision"]:checked')?.value || "";
+  const body = {
+    decision,
+    comment: document.getElementById("dcSignComment")?.value || "",
+  };
+  const design = document.getElementById("dcDesignComments");
+  if (design) body.design_comments = design.value || "";
+  try {
+    await api(`/api/devcon/${docId}/sign`, { method: "POST", body: JSON.stringify(body) });
+    toast("Подпись сохранена", "success");
+    renderDevconEditor(docId);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function returnDevconToDraft(docId) {
+  const comment = prompt("Комментарий для технолога (почему возврат):", "Исправьте part number проекта на наш.");
+  if (comment == null) return;
+  try {
+    await api(`/api/devcon/${docId}/return-draft`, {
+      method: "POST",
+      body: JSON.stringify({ comment: String(comment).trim() }),
+    });
+    toast("Возвращено технологу — данные бланка сохранены", "success");
+    renderDevconEditor(docId);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function deleteDevcon(docId) {
+  if (!await confirmModal("Удалить черновик DEV-CON?", "Удалить", true)) return;
+  try {
+    await api(`/api/devcon/${docId}`, { method: "DELETE" });
+    toast("Удалено", "success");
+    navigate("#devcon");
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function downloadDevconDocx(docId, number) {
+  try {
+    await downloadBlob(`/api/devcon/${docId}/export.docx`, `${number || "DEV-CON"}.docx`);
+  } catch (e) {
+    toast(e.message || "Не удалось скачать", "error");
+  }
+}
+
 async function renderAckBoard() {
   document.getElementById("pageTitle").textContent = "Лист ознакомления";
   document.getElementById("headerActions").innerHTML =
@@ -13815,10 +18001,19 @@ async function renderAckCreate() {
 }
 
 function ackFileOpenCall(doc, file, index) {
-  if (index === 0) {
-    return `openFilePreview(${JSON.stringify(doc.order_file_url)}, ${JSON.stringify(file.name || doc.order_file_name || "Файл")})`;
+  const name = file.name || (index === 0 ? doc.order_file_name : "") || "Файл";
+  const url = (index === 0 ? doc.order_file_url : "") || file.url;
+  const safeUrl = JSON.stringify(url);
+  const safeName = JSON.stringify(name);
+  if (canOpenFileInBrowser(name)) {
+    return `openFilePreview(${safeUrl}, ${safeName})`;
   }
-  return `openFilePreview(${JSON.stringify(file.url)}, ${JSON.stringify(file.name || "Файл")})`;
+  return `downloadBlob(${safeUrl}, ${safeName}).catch(function(e){toast(e.message||"Не удалось скачать","error")})`;
+}
+
+function ackFileButtonLabel(file) {
+  const name = file.name || "файл";
+  return `${canOpenFileInBrowser(name) ? "Открыть" : "Скачать"} ${name}`;
 }
 
 function ackPeopleOptions(people, selectedId) {
@@ -13835,25 +18030,32 @@ async function renderAckDetail(ackId) {
     window._ackDoc = doc;
     window._ackMeta = meta;
     const canEdit = !!doc.can_edit;
+    const canArrange = canEdit || !!doc.can_arrange;
     document.getElementById("pageTitle").textContent = doc.number;
     document.getElementById("headerActions").innerHTML = `
       <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#ack')">← К списку</button>
+      ${doc.can_unlock_edit ? `<button type="button" class="btn btn-secondary btn-sm" onclick="unlockAckEdit('${doc.id}')">Редактировать</button>` : ""}
+      ${doc.can_send_to_datasheets ? `<button type="button" class="btn btn-primary btn-sm" onclick="openAckSendToDatasheets('${doc.id}')">В папку Даташиты</button>` : ""}
       ${doc.can_export_pack ? `<button type="button" class="btn btn-primary btn-sm" onclick="openAckPackDocx('${doc.id}')">Скачать общий Word</button>` : ""}
-      <button type="button" class="btn btn-secondary btn-sm" onclick="openAckDocx('${doc.id}', false)">Открыть лист</button>
       <button type="button" class="btn btn-secondary btn-sm" onclick="openAckDocx('${doc.id}', true)">Скачать лист</button>
-      ${doc.can_delete ? `<button type="button" class="btn btn-danger btn-sm" onclick="deleteAckSheet('${doc.id}')">Удалить</button>` : ""}`;
+      ${doc.can_delete ? `<button type="button" class="btn btn-danger btn-sm" onclick="deleteAckSheet('${doc.id}')">${doc.status === "draft" ? "Удалить" : "Отозвать"}</button>` : ""}`;
 
     const currentStep = doc.current_step;
+    const ackSystem = (doc.signers || []).filter((s) => !s.paper_sign);
+    const ackPaper = (doc.signers || []).filter((s) => s.paper_sign);
+    const ackSystemSigned = ackSystem.filter((s) => s.status === "approved").length;
     const signersHtml = (doc.signers || []).map((s) => {
       const person = s.user?.short_name || s.short_name || s.user?.display_name || "—";
       const step = s.step || 1;
-      const waiting = s.status === "approved"
+      const waiting = s.paper_sign
+        ? "на бумаге"
+        : s.status === "approved"
         ? formatDocDate(s.decided_at)
         : (doc.status === "circulating" && currentStep && step !== currentStep ? "ждёт очередь" : "ожидает");
-      return `<tr class="ack-signer-row" data-signer-id="${s.id}" ${canEdit ? 'draggable="true"' : ""}>
-        ${canEdit ? `<td class="ack-drag-handle" title="Перетащите, чтобы изменить порядок">⠿</td>` : ""}
-        <td>${canEdit
-          ? `<input class="input ack-signer-step" data-signer-id="${s.id}" type="number" min="1" max="99" value="${step}" />`
+      return `<tr class="ack-signer-row" data-signer-id="${s.id}" ${canArrange ? 'draggable="true"' : ""}>
+        ${canArrange ? `<td class="ack-drag-handle" title="Перетащите: так человек будет стоять в списке и в Word">⠿</td>` : ""}
+        <td>${canArrange
+          ? `<input class="input ack-signer-step" data-signer-id="${s.id}" type="number" min="1" max="99" value="${step}" title="Кто подписывает после кого" />`
           : esc(String(step))}</td>
         <td>${canEdit
           ? `<input class="input ack-signer-job" data-signer-id="${s.id}" value="${esc(s.job_title || "")}" placeholder="Должность *" maxlength="256" />`
@@ -13891,7 +18093,7 @@ async function renderAckDetail(ackId) {
             <div class="muted">Лист ознакомления</div>
             <h2 style="margin:0">${esc(doc.number)}</h2>
             <div style="margin-top:6px">${ackStatusBadge(doc.status)} <span class="muted">${esc(doc.status_label || "")}</span>
-              · подписали ${doc.signed_count || 0} из ${doc.signers_count || 0}</div>
+              · подписали ${ackSystemSigned} из ${ackSystem.length}${ackPaper.length ? " · руководство на бумаге" : ""}</div>
           </div>
           <div class="muted" style="text-align:right;font-size:13px">
             ${docMetaPersonLine("Создал", doc.creator?.short_name || doc.creator?.display_name, doc.created_at)}<br>
@@ -13899,6 +18101,12 @@ async function renderAckDetail(ackId) {
             ${doc.closed_at ? `Закрыто: ${formatDocDate(doc.closed_at)}` : ""}
           </div>
         </div>
+
+        ${doc.edit_reason ? `<div class="card" style="margin:0 0 8px;padding:12px;background:var(--surface-muted,#f6f7f9)">
+          <strong>Причина правки</strong>
+          <div style="margin-top:4px">${esc(doc.edit_reason)}</div>
+          ${doc.edited_at ? `<div class="muted" style="margin-top:4px">${esc(formatDocDate(doc.edited_at))}</div>` : ""}
+        </div>` : ""}
 
         <div class="grid-2">
           <label class="field" style="grid-column:1 / -1"><span>Заголовок *</span>
@@ -13908,24 +18116,30 @@ async function renderAckDetail(ackId) {
           <textarea class="input" id="ackBodyText" rows="3" ${canEdit ? "" : "disabled"} placeholder="Абзац к листу ознакомления">${esc(doc.body_text || "")}</textarea></label>
 
         ${doc.status === "closed" ? `<div class="card" style="margin:8px 0;padding:12px;background:#f4f8f4">
-          <strong>Все ознакомились.</strong>
+          <strong>${ackPaper.length ? "Все, кто подписывает в системе, ознакомились." : "Все ознакомились."}</strong>
+          ${ackPaper.length ? " Руководство подписывает лист на бумаге." : ""}
           ${doc.can_export_pack
             ? ` Скачайте один Word: приказ + лист ознакомления с подписями.`
             : ` Скачайте лист ознакомления с подписями.`}
+          ${doc.can_send_to_datasheets
+            ? ` Глава ОТК может отметить даташиты и отправить в библиотеку «Даташиты».`
+            : ""}
           <div class="toolbar" style="margin-top:8px">
+            ${doc.can_send_to_datasheets
+              ? `<button type="button" class="btn btn-primary btn-sm" onclick="openAckSendToDatasheets('${doc.id}')">В папку Даташиты</button>`
+              : ""}
             ${doc.can_export_pack
               ? `<button type="button" class="btn btn-primary btn-sm" onclick="openAckPackDocx('${doc.id}')">Скачать общий Word</button>`
               : `<button type="button" class="btn btn-primary btn-sm" onclick="openAckDocx('${doc.id}', true)">Скачать лист</button>`}
           </div>
         </div>` : ""}
 
-        <h3 class="card-title" style="margin-top:8px">Файлы <span class="muted" style="font-weight:400">(необязательно, можно несколько)</span></h3>
-        <p class="muted" style="margin:0 0 8px">Можно не прикладывать: тогда это просто лист на подписи. Файлы — PDF, Word, Excel, PowerPoint, JPEG и другие изображения. Их видят все, кто получил лист.</p>
+        <h3 class="card-title" style="margin-top:8px">Файлы</h3>
         ${doc.current_step ? `<p class="muted" style="margin:0 0 8px">Сейчас ступень <strong>${esc(String(doc.current_step))}</strong>.</p>` : ""}
         <div class="toolbar" style="gap:8px;flex-wrap:wrap">
           ${(doc.files || []).length
             ? (doc.files || []).map((file, i) => `<span style="display:inline-flex;gap:4px;align-items:center">
-                <button type="button" class="btn btn-secondary btn-sm" onclick='${ackFileOpenCall(doc, file, i)}'>Открыть ${esc(file.name || "файл")}</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick='${ackFileOpenCall(doc, file, i)}'>${esc(ackFileButtonLabel(file))}</button>
                 ${canEdit && file.id ? `<button type="button" class="btn btn-link btn-sm" onclick="deleteAckOrderFile('${doc.id}','${file.id}')">убрать</button>` : ""}
               </span>`).join("")
             : `<span class="muted">Файлов нет — отправится только лист</span>`}
@@ -13936,16 +18150,16 @@ async function renderAckDetail(ackId) {
         </div>
 
         <h3 class="card-title" style="margin-top:12px">Ознакомлены</h3>
-        ${canEdit ? `<p class="muted" style="margin:0 0 6px">Ступень — кто за кем. Одинаковый номер получает лист вместе. Следующий номер — только когда все на текущей ступени нажали «Ознакомлен». Перетаскивание меняет порядок строк в печатном листе.</p>` : ""}
+        ${canArrange ? `<p class="muted" style="margin:0 0 6px">Ступень — кто подписывает после кого. Одинаковый номер подписывает вместе, следующий открывается, когда все на этой ступени нажали «Ознакомлен». Порядок строк — отдельный: перетащите ⠿, и человек встанет именно так в этом списке и в Word.</p>` : ""}
         <div style="overflow:auto">
           <table class="data-table">
-            <thead><tr>${canEdit ? "<th></th>" : ""}<th>Ступень</th><th>Должность</th><th>Согласование</th><th>ФИО</th><th>Дата</th>${canEdit ? "<th></th>" : ""}</tr></thead>
-            <tbody id="ackSignersBody">${signersHtml || `<tr><td colspan="${canEdit ? 7 : 5}" class="muted">Никого не добавили</td></tr>`}</tbody>
+            <thead><tr>${canArrange ? "<th></th>" : ""}<th>Ступень</th><th>Должность</th><th>Согласование</th><th>ФИО</th><th>Дата</th>${canEdit ? "<th></th>" : ""}</tr></thead>
+            <tbody id="ackSignersBody">${signersHtml || `<tr><td colspan="${5 + (canArrange ? 1 : 0) + (canEdit ? 1 : 0)}" class="muted">Никого не добавили</td></tr>`}</tbody>
           </table>
         </div>
         ${addSignerHtml}
 
-        ${canEdit ? `<div class="toolbar" style="gap:8px;margin-top:12px">
+        ${canArrange ? `<div class="toolbar" style="gap:8px;margin-top:12px">
           <button type="button" class="btn btn-secondary" onclick="saveAckDetail('${doc.id}')">Сохранить</button>
           ${doc.can_submit ? `<button type="button" class="btn btn-primary" onclick="submitAckSheet('${doc.id}')">Отправить на ознакомление</button>` : ""}
         </div>` : ""}
@@ -13954,7 +18168,7 @@ async function renderAckDetail(ackId) {
         <h3 class="card-title">Ваше ознакомление</h3>
         <p class="muted">${(doc.files || []).length ? "Откройте файлы, ознакомьтесь и подтвердите подпись." : "Ознакомьтесь с листом и подтвердите подпись."}${mySigner.step ? ` Ваша ступень ${mySigner.step}.` : ""}</p>
         <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-          ${(doc.files || []).map((file) => `<a class="btn btn-secondary" href="${esc(file.url)}" target="_blank" rel="noopener">Скачать ${esc(file.name || "файл")}</a>`).join("")}
+          ${(doc.files || []).map((file, i) => `<button type="button" class="btn btn-secondary" onclick='${ackFileOpenCall(doc, file, i)}'>${esc(ackFileButtonLabel(file))}</button>`).join("")}
           <button type="button" class="btn btn-primary" onclick="approveAckSheet('${doc.id}','${mySigner.id}')">Ознакомлен</button>
         </div>
       </div>` : ""}
@@ -13964,7 +18178,7 @@ async function renderAckDetail(ackId) {
       </div>`;
     mountEntitySideChat("ack", doc.id, doc.number);
     mountEntityHistory("ack", doc.id);
-    if (canEdit) bindAckSignerDrag(doc.id);
+    if (canArrange) bindAckSignerDrag(doc.id);
   } catch (e) {
     toast(e.message || "Ошибка", "error");
     navigate("#ack");
@@ -14179,12 +18393,344 @@ async function approveAckSheet(ackId, signerId) {
   }
 }
 
+async function unlockAckEdit(ackId) {
+  openModal(
+    "Редактировать лист",
+    `<div class="form-stack">
+      <p class="muted" style="margin:0">Лист вернётся в черновик. Подписи сбросятся, файлы и текст можно будет поменять, потом отправить снова.</p>
+      <label class="field"><span>Причина *</span>
+        <textarea id="ackEditReason" class="input" rows="3" maxlength="2000" placeholder="Почему нужно изменить документ"></textarea>
+      </label>
+    </div>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" id="ackEditConfirm">Редактировать</button>`
+  );
+  document.getElementById("ackEditConfirm")?.addEventListener("click", async () => {
+    const reason = document.getElementById("ackEditReason")?.value?.trim() || "";
+    if (!reason) return toast("Укажите причину", "error");
+    try {
+      await api(`/api/ack/${ackId}/unlock-edit`, {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      });
+      closeModal();
+      toast("Можно править", "success");
+      renderAckDetail(ackId);
+    } catch (e) {
+      toast(e.message || "Ошибка", "error");
+    }
+  });
+}
+
 async function deleteAckSheet(ackId) {
-  if (!await confirmModal("Удалить черновик листа ознакомления?", "Удалить", true)) return;
+  const sent = window._ackDoc && window._ackDoc.status && window._ackDoc.status !== "draft";
+  const ok = await confirmModal(
+    sent
+      ? "Отозвать лист? Он исчезнет у всех, а участникам придёт уведомление, что ознакомление больше не требуется."
+      : "Удалить черновик листа ознакомления?",
+    sent ? "Отозвать" : "Удалить",
+    true
+  );
+  if (!ok) return;
   try {
     await api(`/api/ack/${ackId}`, { method: "DELETE" });
-    toast("Удалено", "success");
+    toast(sent ? "Лист отозван" : "Удалено", "success");
     navigate("#ack");
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function openAckSendToDatasheets(ackId) {
+  const doc = window._ackDoc;
+  if (!doc || doc.id !== ackId) {
+    try {
+      window._ackDoc = await api(`/api/ack/${ackId}`);
+    } catch (e) {
+      return toast(e.message || "Ошибка", "error");
+    }
+  }
+  const sheet = window._ackDoc;
+  const files = (sheet.files || []).filter((f) => f.id);
+  if (!files.length) return toast("В листе нет файлов для отправки", "error");
+  const sent = new Set(sheet.datasheet_sent_file_ids || []);
+  let projects = [];
+  try {
+    const data = await api("/api/otk-datasheets/projects");
+    projects = data.items || [];
+  } catch (e) {
+    return toast(e.message || "Не удалось загрузить проекты", "error");
+  }
+  const fileChecks = files.map((f) => {
+    const already = sent.has(f.id);
+    return `<label class="ack-person" style="display:flex;gap:8px;align-items:flex-start;padding:6px 0">
+      <input type="checkbox" class="ds-ack-file" value="${esc(f.id)}" ${already ? "checked disabled" : "checked"} />
+      <span>${esc(f.name || "файл")}${already ? ` <span class="muted">· уже в Даташитах</span>` : ""}</span>
+    </label>`;
+  }).join("");
+  const projectOpts = [`<option value="">— новый проект —</option>`]
+    .concat(projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`))
+    .join("");
+  openModal(
+    "В папку Даташиты",
+    `<p class="muted" style="margin-top:0">Отметьте даташиты и выберите проект (или создайте новый). Договоры сюда не кладите — только то, что нужно ОТК.</p>
+     <div style="max-height:220px;overflow:auto;margin-bottom:12px">${fileChecks}</div>
+     <label class="field"><span>Проект</span>
+       <select class="input" id="dsAckProjectId">${projectOpts}</select></label>
+     <label class="field"><span>Или название нового проекта</span>
+       <input class="input" id="dsAckProjectName" placeholder="Например: Lighting / объект" maxlength="256" /></label>`,
+    `<button type="button" class="btn btn-secondary" onclick="closeModal()">Отмена</button>
+     <button type="button" class="btn btn-primary" id="dsAckSendBtn">Отправить</button>`
+  );
+  document.getElementById("dsAckSendBtn").onclick = async () => {
+    const fileIds = [...document.querySelectorAll(".ds-ack-file:checked:not(:disabled)")].map((el) => el.value);
+    if (!fileIds.length) return toast("Отметьте хотя бы один файл", "error");
+    const projectId = (document.getElementById("dsAckProjectId")?.value || "").trim();
+    const projectName = (document.getElementById("dsAckProjectName")?.value || "").trim();
+    if (!projectId && !projectName) return toast("Выберите проект или укажите название нового", "error");
+    try {
+      const res = await api(`/api/otk-datasheets/from-ack/${ackId}`, {
+        method: "POST",
+        body: JSON.stringify({
+          file_ids: fileIds,
+          project_id: projectId || null,
+          project_name: projectName || null,
+        }),
+      });
+      closeModal();
+      const parts = [];
+      if (res.created) parts.push(`добавлено ${res.created}`);
+      if (res.skipped) parts.push(`уже было ${res.skipped}`);
+      toast(`В «${res.project_name}»: ${parts.join(", ") || "готово"}`, "success");
+      renderAckDetail(ackId);
+    } catch (e) {
+      toast(e.message || "Ошибка", "error");
+    }
+  };
+}
+
+async function renderOtkDatasheets() {
+  document.getElementById("pageTitle").textContent = "Даташиты";
+  document.getElementById("headerActions").innerHTML = "";
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  if (currentUser && currentUser.can_otk_datasheets == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+      renderNav();
+    } catch (_e) { /* ignore */ }
+  }
+  if (!currentUser?.can_otk_datasheets && !["admin", "management"].includes(currentUser?.role)) {
+    document.getElementById("pageContent").innerHTML =
+      `<div class="card"><p class="muted">Даташиты доступны сотрудникам ОТК.</p>
+       <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#inbox')">← На дашборд</button></div>`;
+    return;
+  }
+  try {
+    const data = await api("/api/otk-datasheets/projects");
+    const canManage = !!data.can_manage;
+    window._dsCanManage = canManage;
+    document.getElementById("headerActions").innerHTML = canManage
+      ? `<button type="button" class="btn btn-primary btn-sm" onclick="createOtkDatasheetProject()">+ Проект</button>`
+      : "";
+    window._dsProjects = data.items || [];
+    const savedQuery = window._dsSearch || "";
+    document.getElementById("pageContent").innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">Даташиты</h1>
+          <p class="page-subtitle muted">Библиотека ОТК по проектам. Файлы можно открыть и скачать.</p>
+        </div>
+        ${canManage ? `<button type="button" class="btn btn-primary" onclick="createOtkDatasheetProject()">+ Проект</button>` : ""}
+      </div>
+      <input id="dsSearch" class="input" type="search" placeholder="Поиск по проекту или файлу" value="${esc(savedQuery)}" style="max-width:420px;margin-bottom:12px" />
+      <div id="dsGrid"></div>`;
+    document.getElementById("dsSearch")?.addEventListener("input", (event) => {
+      window._dsSearch = event.currentTarget.value || "";
+      paintOtkDatasheetGrid();
+    });
+    paintOtkDatasheetGrid();
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML =
+      `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
+  }
+}
+
+function paintOtkDatasheetGrid() {
+  const box = document.getElementById("dsGrid");
+  if (!box) return;
+  const items = window._dsProjects || [];
+  const q = String(window._dsSearch || "").trim().toLowerCase();
+  const shown = items.map((project) => {
+    const names = project.file_names || [];
+    const nameHit = !q || String(project.name || "").toLowerCase().includes(q);
+    const fileHits = q ? names.filter((name) => String(name || "").toLowerCase().includes(q)) : [];
+    return { project, show: nameHit || fileHits.length > 0, fileHits };
+  }).filter((row) => row.show);
+  if (!items.length) {
+    box.innerHTML = `<div class="empty-state card"><p>Проектов пока нет.${window._dsCanManage ? " Создайте первый — или отправьте файлы из закрытого ознакомления." : ""}</p></div>`;
+    return;
+  }
+  if (!shown.length) {
+    box.innerHTML = `<div class="empty-state card"><p>Ничего не найдено</p></div>`;
+    return;
+  }
+  box.innerHTML = `<div class="registers-grid">${shown.map(({ project, fileHits }) => `
+      <button type="button" class="create-kind-card registers-card" onclick="navigate('#otk-datasheets/${project.id}')">
+        <strong>${esc(project.name)}</strong>
+        <span class="muted">${project.files_count} файл(ов)${project.updated_at ? ` · ${esc(formatDocDate(project.updated_at))}` : ""}</span>
+        ${fileHits.length ? `<span class="muted">${fileHits.slice(0, 3).map((name) => esc(name)).join("<br>")}${fileHits.length > 3 ? "<br>…" : ""}</span>` : ""}
+      </button>`).join("")}</div>`;
+}
+
+async function renderOtkDatasheetProject(projectId) {
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  try {
+    const project = await api(`/api/otk-datasheets/projects/${projectId}`);
+    const canManage = !!project.can_manage;
+    document.getElementById("pageTitle").textContent = project.name;
+    document.getElementById("headerActions").innerHTML = `
+      <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#otk-datasheets')">← Даташиты</button>
+      ${canManage ? `<button type="button" class="btn btn-secondary btn-sm" onclick="renameOtkDatasheetProject('${project.id}', ${JSON.stringify(project.name)})">Переименовать</button>` : ""}
+      ${canManage ? `<button type="button" class="btn btn-danger btn-sm" onclick="deleteOtkDatasheetProject('${project.id}')">Удалить проект</button>` : ""}`;
+    if (window._dsFileProject !== project.id) {
+      window._dsFileSearch = "";
+      window._dsFileProject = project.id;
+    }
+    window._dsProjectFiles = project.files || [];
+    window._dsProjectCanManage = canManage;
+    window._dsProjectId = project.id;
+    const savedFileQuery = window._dsFileSearch || "";
+    document.getElementById("pageContent").innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">${esc(project.name)}</h1>
+          <p class="page-subtitle muted" id="dsFileCount">${window._dsProjectFiles.length} файл(ов)</p>
+        </div>
+        ${canManage ? `<label class="btn btn-primary" style="cursor:pointer">
+            Загрузить файл
+            <input type="file" multiple hidden onchange="uploadOtkDatasheetFiles('${project.id}', this.files)" />
+          </label>` : ""}
+      </div>
+      <input id="dsFileSearch" class="input" type="search" placeholder="Поиск по названию файла" value="${esc(savedFileQuery)}" style="max-width:420px;margin-bottom:12px" />
+      <div id="dsFileTable"></div>`;
+    document.getElementById("dsFileSearch")?.addEventListener("input", (event) => {
+      window._dsFileSearch = event.currentTarget.value || "";
+      paintOtkDatasheetFiles();
+    });
+    paintOtkDatasheetFiles();
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+    navigate("#otk-datasheets");
+  }
+}
+
+function paintOtkDatasheetFiles() {
+  const box = document.getElementById("dsFileTable");
+  if (!box) return;
+  const canManage = !!window._dsProjectCanManage;
+  const projectId = window._dsProjectId;
+  const q = String(window._dsFileSearch || "").trim().toLowerCase();
+  const files = (window._dsProjectFiles || []).filter((file) => {
+    if (!q) return true;
+    return String(file.original_name || "").toLowerCase().includes(q);
+  });
+  const count = document.getElementById("dsFileCount");
+  const total = (window._dsProjectFiles || []).length;
+  if (count) count.textContent = q && files.length !== total ? `${files.length} из ${total}` : `${total} файл(ов)`;
+  box.innerHTML = `
+    <div class="card" style="padding:0;overflow:auto">
+      <table class="data-table">
+        <thead><tr><th>Файл</th><th>Кто</th><th>Дата</th><th></th>${canManage ? "<th></th>" : ""}</tr></thead>
+        <tbody>
+          ${files.length ? files.map((f) => {
+            const name = f.original_name || "файл";
+            const openCall = canOpenFileInBrowser(name)
+              ? `openFilePreview(${JSON.stringify(f.url)}, ${JSON.stringify(name)})`
+              : `downloadBlob(${JSON.stringify(f.url)}, ${JSON.stringify(name)}).catch(function(e){toast(e.message||"Не удалось скачать","error")})`;
+            return `<tr>
+              <td><strong>${esc(name)}</strong></td>
+              <td class="muted">${esc(f.uploaded_by?.short_name || f.uploaded_by?.display_name || "—")}</td>
+              <td class="muted">${esc(formatDocDate(f.created_at) || "—")}</td>
+              <td><button type="button" class="btn btn-secondary btn-sm" onclick='${openCall}'>${canOpenFileInBrowser(name) ? "Открыть" : "Скачать"}</button>
+                <button type="button" class="btn btn-link btn-sm" onclick='downloadBlob(${JSON.stringify(f.url)}, ${JSON.stringify(name)}).catch(function(e){toast(e.message||"Ошибка","error")})'>Скачать</button></td>
+              ${canManage ? `<td><button type="button" class="btn btn-link btn-sm" onclick="deleteOtkDatasheetFile('${projectId}','${f.id}')">×</button></td>` : ""}
+            </tr>`;
+          }).join("") : `<tr><td colspan="${canManage ? 5 : 4}" class="muted">${q ? "Ничего не найдено" : "Файлов нет"}</td></tr>`}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+async function createOtkDatasheetProject() {
+  const name = prompt("Название проекта:");
+  if (name == null) return;
+  const trimmed = String(name).trim();
+  if (!trimmed) return toast("Укажите название", "error");
+  try {
+    const row = await api("/api/otk-datasheets/projects", {
+      method: "POST",
+      body: JSON.stringify({ name: trimmed }),
+    });
+    toast("Проект создан", "success");
+    navigate(`#otk-datasheets/${row.id}`);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function renameOtkDatasheetProject(projectId, currentName) {
+  const name = prompt("Новое название проекта:", currentName || "");
+  if (name == null) return;
+  const trimmed = String(name).trim();
+  if (!trimmed) return toast("Укажите название", "error");
+  try {
+    await api(`/api/otk-datasheets/projects/${projectId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: trimmed }),
+    });
+    toast("Переименовано", "success");
+    renderOtkDatasheetProject(projectId);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function deleteOtkDatasheetProject(projectId) {
+  const ok = await confirmModal("Удалить проект и все файлы в нём?", "Удалить проект", true);
+  if (!ok) return;
+  try {
+    await api(`/api/otk-datasheets/projects/${projectId}`, { method: "DELETE" });
+    toast("Проект удалён", "success");
+    navigate("#otk-datasheets");
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function uploadOtkDatasheetFiles(projectId, fileList) {
+  const files = [...(fileList || [])];
+  if (!files.length) return;
+  try {
+    for (const file of files) {
+      const fd = new FormData();
+      fd.append("file", file);
+      await api(`/api/otk-datasheets/projects/${projectId}/files`, { method: "POST", body: fd });
+    }
+    toast(files.length > 1 ? "Файлы загружены" : "Файл загружен", "success");
+    renderOtkDatasheetProject(projectId);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function deleteOtkDatasheetFile(projectId, fileId) {
+  const ok = await confirmModal("Удалить файл из Даташитов?", "Удалить", true);
+  if (!ok) return;
+  try {
+    await api(`/api/otk-datasheets/files/${fileId}`, { method: "DELETE" });
+    toast("Удалено", "success");
+    renderOtkDatasheetProject(projectId);
   } catch (e) {
     toast(e.message || "Ошибка", "error");
   }
@@ -14196,14 +18742,11 @@ async function openAckDocx(ackId, download) {
     if (!res.ok) throw new Error("Не удалось получить Word");
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
-    if (download) {
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${window._ackDoc?.number || "LO"}.docx`;
-      a.click();
-    } else {
-      window.open(url, "_blank", "noopener");
-    }
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${window._ackDoc?.number || "LO"}.docx`;
+    a.click();
+    if (!download) toast("Лист скачан. Откройте его в Word.", "success");
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   } catch (e) {
     toast(e.message || "Ошибка", "error");
@@ -15292,7 +19835,9 @@ function techProjectsMultiHtml(projects, selectedFullName, fieldId, disabled) {
         </label>
       </div>
       <div id="${esc(fieldId)}ListBlock" style="display:${mode === "list" ? "block" : "none"}">
-        <div id="${esc(fieldId)}Box" class="tech-projects-multi" style="border:1px solid var(--border,#ddd);border-radius:8px;padding:10px;max-height:180px;overflow:auto;background:var(--surface,#fff)">
+        <input class="input" type="search" placeholder="Найти WT/26-001…" style="margin-bottom:8px"
+          oninput="filterTechProjects('${esc(fieldId)}', this.value)" />
+        <div id="${esc(fieldId)}Box" class="tech-projects-multi" style="border:1px solid var(--border,#ddd);border-radius:8px;padding:10px;max-height:70vh;overflow:auto;background:var(--surface,#fff)">
           ${checks}
         </div>
       </div>
@@ -15302,6 +19847,14 @@ function techProjectsMultiHtml(projects, selectedFullName, fieldId, disabled) {
           value="${esc(mode === "custom" ? full : "")}" />
       </div>
     </div>`;
+}
+
+function filterTechProjects(fieldId, query) {
+  const needle = String(query || "").trim().toLowerCase();
+  document.querySelectorAll(`#${fieldId}Box .bom-dept-check`).forEach((label) => {
+    const text = (label.textContent || "").toLowerCase();
+    label.style.display = !needle || text.includes(needle) ? "block" : "none";
+  });
 }
 
 function toggleTechProjectMode(fieldId) {
@@ -15651,9 +20204,10 @@ function editRequestStatusBadge(status) {
 
 function editRequestRowHtml(r, { admin } = {}) {
   const who = r.requester?.short_name || r.requester?.display_name || "";
+  const blocked = !!(admin && r.status === "pending" && r.apply_blocked_reason);
   const actions = admin && r.status === "pending"
     ? `<div class="row-actions" style="margin-top:8px">
-        <button type="button" class="btn btn-primary btn-sm" onclick="decideEditRequest('${r.id}','approved')">Разрешить редактирование</button>
+        ${blocked ? `<p class="muted" style="margin:0 0 8px">${esc(r.apply_blocked_reason)}</p>` : `<button type="button" class="btn btn-primary btn-sm" onclick="decideEditRequest('${r.id}','approved')">Разрешить редактирование</button>`}
         <button type="button" class="btn btn-danger btn-sm" onclick="decideEditRequest('${r.id}','rejected')">Отклонить</button>
       </div>`
     : "";
@@ -16486,7 +21040,7 @@ function projectFeedPostHtml(projectId, post, q) {
         <label class="btn btn-secondary btn-sm project-feed-attach-btn" title="Прикрепить файлы">
           📎
           <input type="file" id="feedReplyFiles-${post.id}" multiple hidden
-            accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.xlsx,.pptx,.txt,.csv,.zip"
+            accept="${DOC_UPLOAD_ACCEPT_CHAT}"
             onchange="previewFeedFiles('feedReplyFiles-${post.id}','feedReplyFilesLabel-${post.id}')" />
         </label>
         <button type="submit" class="btn btn-secondary btn-sm">Ответить</button>
@@ -16563,7 +21117,7 @@ async function openProjectFeedThread(projectId, postId) {
           <label class="btn btn-secondary btn-sm project-feed-attach-btn" title="Прикрепить файлы">
             📎
             <input type="file" id="feedReplyModalFiles-${postId}" multiple hidden
-              accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.xlsx,.pptx,.txt,.csv,.zip"
+              accept="${DOC_UPLOAD_ACCEPT_CHAT}"
               onchange="previewFeedFiles('feedReplyModalFiles-${postId}','feedReplyModalFilesLabel-${postId}')" />
           </label>
           <button type="submit" class="btn btn-primary btn-sm">Ответить</button>
@@ -16654,7 +21208,7 @@ async function renderProjectFeed(projectId, el) {
           <label class="btn btn-secondary btn-sm project-feed-attach-btn">
             📎 Файлы
             <input type="file" id="projectFeedFiles" multiple hidden
-              accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.xlsx,.pptx,.txt,.csv,.zip"
+              accept="${DOC_UPLOAD_ACCEPT_CHAT}"
               onchange="previewFeedFiles('projectFeedFiles','projectFeedFilesLabel')" />
           </label>
           <button type="button" class="btn btn-primary btn-sm" onclick="submitProjectFeedPost('${projectId}')">Опубликовать</button>
@@ -16947,7 +21501,7 @@ function projectChecklistNodeHtml(projectId, item, depth, canEdit, blockId) {
         </div>
         <label class="btn btn-secondary btn-sm pcl-file-add">
           + Файл
-          <input type="file" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.xlsx,.pptx,.txt,.csv,.zip,image/*"
+          <input type="file" multiple hidden accept="${DOC_UPLOAD_ACCEPT_CHAT}"
             onchange="uploadProjectChecklistFiles('${projectId}','${item.id}',this)" />
         </label>
       </div>
@@ -17756,6 +22310,1349 @@ async function saveProjectStatus(projectId) {
   renderRoute();
 }
 
+let _catalogSuggestTimer = 0;
+let _catalogSuggestGen = 0;
+let _catalogSuggestHold = false;
+
+function closeCatalogSuggest() {
+  document.getElementById("catalogSuggest")?.remove();
+}
+
+function positionCatalogSuggest(box, anchor) {
+  const rect = anchor.getBoundingClientRect();
+  const width = Math.max(rect.width, 280);
+  const maxHeight = 240;
+  let top = rect.bottom + 4;
+  if (top + 140 > window.innerHeight && rect.top > 180) top = Math.max(8, rect.top - maxHeight - 4);
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+  box.style.left = `${left}px`;
+  box.style.top = `${top}px`;
+  box.style.width = `${width}px`;
+  box.style.maxHeight = `${maxHeight}px`;
+}
+
+function showCatalogSuggest(anchor, items, onPick, labelOf) {
+  closeCatalogSuggest();
+  if (!anchor || _catalogSuggestHold) return;
+  const box = document.createElement("div");
+  box.id = "catalogSuggest";
+  box.className = "catalog-suggest";
+  if (!items.length) {
+    box.innerHTML = `<div class="muted" style="padding:8px 10px">${anchor.value.trim() ? "В списке нет — сохранится как новый" : "Список пока пустой"}</div>`;
+  } else {
+    box.innerHTML = items.map((item, index) => `<button type="button" data-i="${index}">${esc(labelOf(item))}</button>`).join("");
+  }
+  document.body.appendChild(box);
+  positionCatalogSuggest(box, anchor);
+  box.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    _catalogSuggestHold = true;
+  });
+  box.addEventListener("pointerup", (event) => {
+    const btn = event.target.closest("button");
+    _catalogSuggestHold = false;
+    if (!btn) return;
+    const item = items[Number(btn.dataset.i)];
+    if (item) onPick(item);
+    closeCatalogSuggest();
+  });
+  box.addEventListener("pointerleave", () => { _catalogSuggestHold = false; });
+}
+
+function partTokens(value) {
+  const text = String(value || "");
+  const re = /(?<![\p{L}\p{N}])(\p{L}{2,}(?:-[\p{L}\p{N}]+)*\d[\p{L}\p{N}_-]*)(?![\p{L}\p{N}])/giu;
+  return [...text.matchAll(re)].map((match) => match[1]);
+}
+
+function tidyGoodName(value) {
+  return String(value || "")
+    .replace(/\s+([,;])/g, "$1")
+    .replace(/\.,/g, ",")
+    .replace(/\.;/g, ";")
+    .replace(/([,;])(?:\s*[,;])+/g, "$1")
+    .replace(/^[\s,;]+|[\s,;]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitEmbeddedPart(name, partNumber) {
+  const title = String(name || "").replace(/\s+/g, " ").trim();
+  let token = String(partNumber || "").replace(/\s+/g, " ").trim();
+  if (!token) {
+    const tokens = partTokens(title);
+    token = tokens.sort((a, b) => b.length - a.length)[0] || "";
+  }
+  if (!token) return { name: title, part: "" };
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "giu");
+  return { name: tidyGoodName(title.replace(re, " ")) || token, part: token };
+}
+
+function fillGoodFields(tr, item, attr) {
+  if (!tr || !item) return;
+  const split = splitEmbeddedPart(item.name, item.part_number);
+  const desc = tr.querySelector(`[data-${attr}="description"]`);
+  const part = tr.querySelector(`[data-${attr}="part_number"]`);
+  const unit = tr.querySelector(`[data-${attr}="unit"]`);
+  if (desc) desc.value = split.name || "";
+  if (part) part.value = split.part || "";
+  if (unit && item.unit) unit.value = item.unit;
+}
+
+function stripPartFromDescription(input) {
+  const key = input?.dataset?.k || input?.dataset?.f;
+  if (key !== "description") return;
+  const tr = input.closest("tr");
+  const attr = input.dataset.k ? "k" : "f";
+  const part = tr?.querySelector(`[data-${attr}="part_number"]`)?.value?.trim() || "";
+  if (!part) return;
+  const split = splitEmbeddedPart(input.value, "");
+  if (split.part.toLowerCase() !== part.toLowerCase()) return;
+  if (split.name && split.name !== input.value.trim()) input.value = split.name;
+}
+
+function addStockIssueLine(item) {
+  window._whIssueDraft = [...(window._whIssueDraft || []), {
+    item_name: item.name || "",
+    qty: "1",
+    unit: item.unit || "",
+    comment: document.getElementById("whJournalComment")?.value?.trim() || "",
+    expect_return: !!document.getElementById("whJournalReturn")?.checked,
+    pile_id: item.id,
+    supplier_name: item.supplier_name || "",
+    free_qty: item.free_qty,
+  }];
+  const search = document.getElementById("whStockSearch");
+  if (search) search.value = "";
+  renderWhIssueLines();
+}
+
+function catalogFieldKind(input) {
+  if (!input || input.disabled) return null;
+  if (input.id === "whStockSearch") return "stock";
+  if (input.id === "icSupplier") return "suppliers";
+  const icRow = input.closest?.("#icLines");
+  const taRow = input.closest?.("#taLinesBody");
+  const key = input.dataset.k || input.dataset.f;
+  if ((icRow || taRow) && (key === "description" || key === "part_number")) return "goods";
+  return null;
+}
+
+function exactCatalogHit(items, text, kind) {
+  const query = String(text || "").trim().toLowerCase();
+  if (!query) return null;
+  const hits = (items || []).filter((item) => {
+    if (kind === "suppliers") return String(item.name || "").trim().toLowerCase() === query;
+    return String(item.name || "").trim().toLowerCase() === query
+      || String(item.part_number || "").trim().toLowerCase() === query;
+  });
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function applyCatalogHit(input, item, kind) {
+  if (!input || !item) return;
+  if (kind === "stock") {
+    addStockIssueLine(item);
+    return;
+  }
+  if (kind === "suppliers") {
+    input.value = item.name || "";
+    return;
+  }
+  const attr = input.dataset.k ? "k" : "f";
+  fillGoodFields(input.closest("tr"), item, attr);
+}
+
+async function openCatalogPicker(input) {
+  const kind = catalogFieldKind(input);
+  if (!kind || _catalogSuggestHold) return;
+  const gen = ++_catalogSuggestGen;
+  const query = input.value.trim();
+  try {
+    if (kind === "stock") {
+      if (!query) return;
+      const data = await api(`/api/stock?q=${encodeURIComponent(query)}`);
+      if (gen !== _catalogSuggestGen || document.activeElement !== input || _catalogSuggestHold) return;
+      showCatalogSuggest(input, data.items || [], (item) => applyCatalogHit(input, item, kind), (item) => {
+        const who = item.supplier_name || "без поставщика";
+        return `${item.name} · ${who} · свободно ${item.free_qty} ${item.unit || ""}`.trim();
+      });
+      return;
+    }
+    const data = await api(`/api/catalog/${kind}?q=${encodeURIComponent(query)}`);
+    if (gen !== _catalogSuggestGen || document.activeElement !== input || _catalogSuggestHold) return;
+    const items = (data.items || []).slice(0, 20);
+    showCatalogSuggest(input, items, (item) => applyCatalogHit(input, item, kind), (item) => {
+      if (kind === "suppliers") return item.name;
+      const split = splitEmbeddedPart(item.name, item.part_number);
+      return [split.name, split.part, item.unit].filter(Boolean).join(" · ");
+    });
+    if (kind === "goods") await fillKnownPart(input, gen);
+  } catch (e) {
+    if (gen === _catalogSuggestGen && e?.message && e.message !== "Unauthorized") toast(e.message, "error");
+  }
+}
+
+async function fillKnownPart(input, gen) {
+  const tr = input?.closest?.("tr");
+  if (!tr) return;
+  const attr = input.dataset.k ? "k" : "f";
+  const key = input.dataset.k || input.dataset.f;
+  const token = key === "part_number" ? input.value.trim() : splitEmbeddedPart(input.value, "").part;
+  if (!token) return;
+  try {
+    const data = await api(`/api/catalog/goods?q=${encodeURIComponent(token)}`);
+    if (gen != null && gen !== _catalogSuggestGen) return;
+    const hits = (data.items || []).filter((item) => splitEmbeddedPart(item.name, item.part_number).part.toLowerCase() === token.toLowerCase());
+    if (hits.length !== 1) return;
+    const split = splitEmbeddedPart(hits[0].name, hits[0].part_number);
+    const part = tr.querySelector(`[data-${attr}="part_number"]`);
+    const desc = tr.querySelector(`[data-${attr}="description"]`);
+    const unit = tr.querySelector(`[data-${attr}="unit"]`);
+    if (part && document.activeElement !== part && (!part.value.trim() || part.value.trim().toLowerCase() === split.part.toLowerCase())) {
+      part.value = split.part;
+    }
+    if (unit && hits[0].unit && document.activeElement !== unit && !unit.value.trim()) unit.value = hits[0].unit;
+    if (desc && document.activeElement !== desc && !desc.value.trim()) desc.value = split.name;
+  } catch (_e) { /* номер останется в тексте, пока карточки нет */ }
+}
+
+async function autofillExactCatalog(input) {
+  const kind = catalogFieldKind(input);
+  if (!kind || kind === "stock") return;
+  stripPartFromDescription(input);
+  const query = input.value.trim();
+  if (!query) return;
+  try {
+    const data = await api(`/api/catalog/${kind}?q=${encodeURIComponent(query)}`);
+    const exact = exactCatalogHit(data.items || [], query, kind);
+    if (exact && document.activeElement !== input) applyCatalogHit(input, exact, kind);
+    else if (kind === "goods") await fillKnownPart(input, null);
+    stripPartFromDescription(input);
+  } catch (_e) { /* остаётся набранный текст */ }
+}
+
+function installCatalogSuggest() {
+  if (window._catalogSuggestOn) return;
+  window._catalogSuggestOn = true;
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.target?.id === "whStockSearch") event.preventDefault();
+    if (event.key === "Escape") closeCatalogSuggest();
+  });
+  const queue = (input, delay) => {
+    if (!catalogFieldKind(input) || _catalogSuggestHold) return;
+    clearTimeout(_catalogSuggestTimer);
+    _catalogSuggestTimer = setTimeout(() => openCatalogPicker(input), delay);
+  };
+  document.addEventListener("focusin", (event) => queue(event.target, 0));
+  document.addEventListener("input", (event) => queue(event.target, 160));
+  document.addEventListener("focusout", (event) => {
+    const input = event.target;
+    if (!catalogFieldKind(input)) return;
+    setTimeout(() => {
+      if (_catalogSuggestHold) return;
+      const active = document.activeElement;
+      if (active === input || active?.closest?.("#catalogSuggest")) return;
+      closeCatalogSuggest();
+      autofillExactCatalog(input);
+    }, 220);
+  });
+  const reposition = () => {
+    const box = document.getElementById("catalogSuggest");
+    const anchor = document.activeElement;
+    if (box && anchor && catalogFieldKind(anchor)) positionCatalogSuggest(box, anchor);
+  };
+  window.addEventListener("scroll", reposition, true);
+  window.addEventListener("resize", reposition);
+}
+
+async function renderCatalog() {
+  installCatalogSuggest();
+  document.getElementById("pageTitle").textContent = "Товары";
+  document.getElementById("headerActions").innerHTML = "";
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  if (currentUser && currentUser.can_catalog == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+      renderNav();
+    } catch (_e) { /* ignore */ }
+  }
+  const tab = window._catalogTab === "suppliers" ? "suppliers" : "goods";
+  try {
+    const data = await api(`/api/catalog/${tab}${window._catalogQuery ? `?q=${encodeURIComponent(window._catalogQuery)}` : ""}`);
+    const manage = !!data.can_manage;
+    document.getElementById("pageContent").innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">Товары</h1>
+          <p class="page-subtitle muted">Названия и номера могут менять ОТК, закуп, техник и склад. Остатки по-прежнему отдельно.</p>
+        </div>
+      </div>
+      <div class="toolbar" style="gap:8px;margin-bottom:12px">
+        <button type="button" class="btn btn-sm ${tab === "goods" ? "btn-primary" : "btn-secondary"}" id="catalogTabGoods">Товары</button>
+        <button type="button" class="btn btn-sm ${tab === "suppliers" ? "btn-primary" : "btn-secondary"}" id="catalogTabSuppliers">Поставщики</button>
+      </div>
+      <input id="catalogSearch" class="input" type="search" placeholder="Поиск" value="${esc(window._catalogQuery || "")}" style="max-width:420px;margin-bottom:12px" />
+      ${manage ? (tab === "goods"
+        ? `<form id="catalogAdd" class="card wh-journal-form" style="margin-bottom:12px">
+            <label>Название<input class="input" name="name" required /></label>
+            <label>№ детали<input class="input" name="part_number" /></label>
+            <label>Ед.<input class="input" name="unit" placeholder="шт" /></label>
+            <button class="btn btn-primary" type="submit">Добавить</button>
+          </form>`
+        : `<form id="catalogAdd" class="card wh-journal-form" style="margin-bottom:12px">
+            <label>Поставщик<input class="input" name="name" required /></label>
+            <button class="btn btn-primary" type="submit">Добавить</button>
+          </form>`) : ""}
+      <div class="card" style="padding:0;overflow:auto"><table class="data-table">
+        <thead><tr>${tab === "goods"
+          ? `<th>Название</th><th>№ детали</th><th>Ед.</th>${manage ? "<th></th>" : ""}`
+          : `<th>Поставщик</th>${manage ? "<th></th>" : ""}`}</tr></thead>
+        <tbody>${(data.items || []).map((item) => {
+          const actions = manage
+            ? `<td style="white-space:nowrap"><button type="button" class="btn btn-sm btn-secondary" data-catalog-edit="${esc(item.id)}">Изменить</button> <button type="button" class="btn btn-sm btn-danger" data-catalog-delete="${esc(item.id)}">Удалить</button></td>`
+            : "";
+          return tab === "goods"
+            ? `<tr><td>${esc(item.name)}</td><td>${esc(item.part_number || "—")}</td><td>${esc(item.unit || "—")}</td>${actions}</tr>`
+            : `<tr><td>${esc(item.name)}</td>${actions}</tr>`;
+        }).join("") || `<tr><td class="muted" colspan="${manage ? 4 : 3}">Пока пусто</td></tr>`}</tbody>
+      </table></div>`;
+    window._catalogItems = data.items || [];
+    document.getElementById("catalogTabGoods")?.addEventListener("click", () => {
+      window._catalogTab = "goods";
+      renderCatalog();
+    });
+    document.getElementById("catalogTabSuppliers")?.addEventListener("click", () => {
+      window._catalogTab = "suppliers";
+      renderCatalog();
+    });
+    document.getElementById("catalogSearch")?.addEventListener("input", (event) => {
+      window._catalogQuery = event.target.value.trim();
+      window._catalogRefocus = true;
+      clearTimeout(window._catalogSearchTimer);
+      window._catalogSearchTimer = setTimeout(renderCatalog, 200);
+    });
+    if (window._catalogRefocus) {
+      const box = document.getElementById("catalogSearch");
+      box?.focus();
+      const end = box?.value.length || 0;
+      box?.setSelectionRange(end, end);
+      window._catalogRefocus = false;
+    }
+    document.getElementById("catalogAdd")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const body = Object.fromEntries(new FormData(form).entries());
+      try {
+        await api(`/api/catalog/${tab}`, { method: "POST", body: JSON.stringify(body) });
+        toast("Сохранено", "success");
+        renderCatalog();
+      } catch (e) {
+        toast(e.message || "Не удалось добавить", "error");
+      }
+    });
+    document.querySelectorAll("[data-catalog-edit]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const item = (window._catalogItems || []).find((row) => row.id === button.getAttribute("data-catalog-edit"));
+        if (item) openCatalogEdit(tab, item);
+      });
+    });
+    document.querySelectorAll("[data-catalog-delete]").forEach((button) => {
+      button.addEventListener("click", () => deleteCatalogItem(tab, button.getAttribute("data-catalog-delete")));
+    });
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
+  }
+}
+
+function openCatalogEdit(tab, item) {
+  const goods = tab === "goods";
+  openModal(
+    goods ? "Товар" : "Поставщик",
+    goods
+      ? `<form id="catalogEdit" class="stack">
+          <label>Название<input class="input" name="name" required value="${esc(item.name || "")}" /></label>
+          <label>№ детали<input class="input" name="part_number" value="${esc(item.part_number || "")}" /></label>
+          <label>Ед.<input class="input" name="unit" value="${esc(item.unit || "")}" /></label>
+        </form>`
+      : `<form id="catalogEdit" class="stack">
+          <label>Поставщик<input class="input" name="name" required value="${esc(item.name || "")}" /></label>
+        </form>`,
+    `<button type="button" class="btn btn-secondary" id="catalogEditCancel">Отмена</button>
+     <button type="button" class="btn btn-primary" id="catalogEditSave">Сохранить</button>`
+  );
+  document.getElementById("catalogEditCancel")?.addEventListener("click", closeModal);
+  document.getElementById("catalogEditSave")?.addEventListener("click", async () => {
+    const form = document.getElementById("catalogEdit");
+    if (!form?.reportValidity()) return;
+    const body = Object.fromEntries(new FormData(form).entries());
+    try {
+      await api(`/api/catalog/${tab}/${item.id}`, { method: "PATCH", body: JSON.stringify(body) });
+      closeModal();
+      toast("Сохранено", "success");
+      renderCatalog();
+    } catch (e) {
+      toast(e.message || "Не удалось сохранить", "error");
+    }
+  });
+}
+
+async function deleteCatalogItem(tab, id) {
+  if (!id) return;
+  const goods = tab === "goods";
+  const question = goods
+    ? "Убрать товар из справочника? Остатки по нему сохранятся."
+    : "Убрать поставщика из справочника?";
+  if (!confirm(question)) return;
+  try {
+    await api(`/api/catalog/${tab}/${id}`, { method: "DELETE" });
+    toast("Удалено", "success");
+    renderCatalog();
+  } catch (e) {
+    toast(e.message || "Не удалось удалить", "error");
+  }
+}
+
+function shopTabs(tab) {
+  const button = (id, label) =>
+    `<button type="button" class="btn btn-sm ${tab === id ? "btn-primary" : "btn-secondary"}" data-shop-tab="${id}">${label}</button>`;
+  return `<div class="toolbar" style="gap:8px;margin-bottom:12px">${button("journal", "Журнал")}${button("goods", "Вещи")}${button("projects", "Проекты")}</div>`;
+}
+
+function bindShopTabs() {
+  document.querySelectorAll("[data-shop-tab]").forEach((button) => {
+    button.addEventListener("click", () => {
+      window._shopTab = button.getAttribute("data-shop-tab");
+      renderShopIssue();
+    });
+  });
+}
+
+function shopSummaryHtml(summary) {
+  if (!summary?.length) return "";
+  return `<div class="card" style="margin-top:12px">
+    <h3 style="margin-top:0">Итого по фильтру</h3>
+    ${summary.map((group) => `<p style="margin-bottom:4px"><strong>${esc(group.project)}</strong></p>
+      <ul style="margin-top:0">${(group.items || []).map((item) => `<li>${esc(item.name)} — ${esc(item.qty)} ${esc(item.unit || "")}</li>`).join("")}</ul>`).join("")}
+  </div>`;
+}
+
+async function renderShopIssue() {
+  document.getElementById("pageTitle").textContent = "Выдача цеха";
+  document.getElementById("headerActions").innerHTML = "";
+  if (currentUser && currentUser.can_shop == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+      renderNav();
+    } catch (_e) { /* ignore */ }
+  }
+  if (!currentUser?.can_shop) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><h3>Нет доступа</h3>
+      <p class="muted">Журнал виден цеху, руководству и админу.</p></div>`;
+    return;
+  }
+  const tab = window._shopTab || "journal";
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  try {
+    if (tab === "goods") return await renderShopGoods();
+    if (tab === "projects") return await renderShopProjects();
+    return await renderShopJournal();
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
+  }
+}
+
+async function renderShopJournal() {
+  const filters = window._shopFilters || { project_id: "", worker: "", item: "", date_from: "", date_to: "" };
+  const params = new URLSearchParams();
+  if (filters.project_id) params.set("project_id", filters.project_id);
+  if (filters.worker) params.set("worker", filters.worker);
+  if (filters.item) params.set("item", filters.item);
+  if (filters.date_from) params.set("date_from", filters.date_from);
+  if (filters.date_to) params.set("date_to", filters.date_to);
+  const [journal, goods, projects] = await Promise.all([
+    api(`/api/shop/issues?${params}`),
+    api("/api/shop/goods"),
+    api("/api/shop/projects"),
+  ]);
+  const canIssue = !!journal.can_issue;
+  const rows = journal.items || [];
+  const goodOptions = (goods.items || []).map((item) => `<option value="${esc(item.id)}">${esc(item.name)}${item.unit ? ` · ${esc(item.unit)}` : ""}</option>`).join("");
+  const projectOptions = (projects.items || []).map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("");
+  const filterProjectOptions = (projects.items || []).map((item) => `<option value="${esc(item.id)}"${filters.project_id === item.id ? " selected" : ""}>${esc(item.name)}</option>`).join("");
+  const form = canIssue
+    ? `<form class="card" id="shopIssueForm" style="margin-bottom:12px">
+        <h2 style="margin-top:0">Выдать</h2>
+        <div class="wh-journal-form">
+          <label>Вещь
+            <select class="select" id="shopGood" required>
+              <option value="">Выберите</option>
+              ${goodOptions}
+            </select>
+          </label>
+          <label>Кол-во<input class="input" id="shopQty" required inputmode="decimal" placeholder="1" /></label>
+          <label>Проект
+            <select class="select" id="shopProject" required>
+              <option value="">Выберите</option>
+              ${projectOptions}
+            </select>
+          </label>
+          <button type="submit" class="btn btn-primary">Выдать по Face ID</button>
+        </div>
+        <p class="muted" style="margin-bottom:0">Как на складе: после «Выдать» откроется камера — ФИО работника подставится из Face ID.</p>
+      </form>`
+    : "";
+  document.getElementById("pageContent").innerHTML = `
+    <div class="page-head">
+      <h1 class="page-title">Выдача цеха</h1>
+      <p class="muted">Кому, что, сколько и на какой проект. По этим записям потом собирается отчёт.</p>
+    </div>
+    ${shopTabs("journal")}
+    ${form}
+    <section class="card">
+      <div class="wh-journal-filters">
+        <label>Проект
+          <select class="select" id="shopFilterProject">
+            <option value="">Все</option>
+            ${filterProjectOptions}
+          </select>
+        </label>
+        <label>Работник<input class="input" id="shopFilterWorker" value="${esc(filters.worker)}" /></label>
+        <label>Вещь<input class="input" id="shopFilterItem" value="${esc(filters.item)}" /></label>
+        <label>С<input class="input" id="shopFilterFrom" type="date" value="${esc(filters.date_from)}" /></label>
+        <label>По<input class="input" id="shopFilterTo" type="date" value="${esc(filters.date_to)}" /></label>
+        <button type="button" class="btn btn-secondary" id="shopFilterApply">Показать</button>
+      </div>
+      <div class="table-wrap"><table class="data-table">
+        <thead><tr><th>Когда</th><th>Работник</th><th>Вещь</th><th>Кол-во</th><th>Проект</th><th>Выдал</th>${canIssue ? "<th></th>" : ""}</tr></thead>
+        <tbody>${rows.map((row) => `<tr>
+          <td>${esc(row.created_label || "")}</td>
+          <td>${esc(row.worker_name)}</td>
+          <td>${esc(row.item_name)}</td>
+          <td>${esc(row.qty)} ${esc(row.unit || "")}</td>
+          <td>${esc(row.project_name)}</td>
+          <td>${esc(row.issuer_name || "")}</td>
+          ${canIssue ? `<td><button type="button" class="btn btn-sm btn-danger" data-shop-del="${esc(row.id)}">Удалить</button></td>` : ""}
+        </tr>`).join("") || `<tr><td class="muted" colspan="7">Пока нет выдач</td></tr>`}
+        </tbody>
+      </table></div>
+    </section>
+    ${shopSummaryHtml(journal.summary)}`;
+  bindShopTabs();
+  document.getElementById("shopIssueForm")?.addEventListener("submit", saveShopIssue);
+  document.getElementById("shopFilterApply")?.addEventListener("click", () => {
+    window._shopFilters = {
+      project_id: document.getElementById("shopFilterProject")?.value || "",
+      worker: document.getElementById("shopFilterWorker")?.value.trim() || "",
+      item: document.getElementById("shopFilterItem")?.value.trim() || "",
+      date_from: document.getElementById("shopFilterFrom")?.value || "",
+      date_to: document.getElementById("shopFilterTo")?.value || "",
+    };
+    renderShopIssue();
+  });
+  document.querySelectorAll("[data-shop-del]").forEach((button) => {
+    button.addEventListener("click", () => deleteShopIssue(button.getAttribute("data-shop-del")));
+  });
+}
+
+async function saveShopIssue(event) {
+  event.preventDefault();
+  const goodId = document.getElementById("shopGood")?.value || "";
+  const qty = document.getElementById("shopQty")?.value || "";
+  const projectId = document.getElementById("shopProject")?.value || "";
+  if (!goodId) return toast("Выберите вещь", "error");
+  if (!qty) return toast("Укажите количество", "error");
+  if (!projectId) return toast("Выберите проект", "error");
+  const image = await openFaceVerifyModal({
+    mode: "capture",
+    title: "Кто забирает",
+  });
+  if (!image) return;
+  try {
+    await api("/api/shop/issues", {
+      method: "POST",
+      body: JSON.stringify({
+        good_id: goodId,
+        qty,
+        project_id: projectId,
+        image_base64: image,
+      }),
+      timeout: 45000,
+    });
+    toast("Выдача записана", "success");
+    renderShopIssue();
+  } catch (e) {
+    toast(e.message || "Не удалось записать", "error");
+  }
+}
+
+async function deleteShopIssue(id) {
+  if (!id || !confirm("Убрать эту выдачу из журнала?")) return;
+  try {
+    await api(`/api/shop/issues/${id}`, { method: "DELETE" });
+    toast("Запись убрана", "success");
+    renderShopIssue();
+  } catch (e) {
+    toast(e.message || "Не удалось удалить", "error");
+  }
+}
+
+async function renderShopGoods() {
+  const data = await api("/api/shop/goods?all=1");
+  const manage = !!data.can_manage;
+  document.getElementById("pageContent").innerHTML = `
+    <div class="page-head"><h1 class="page-title">Вещи цеха</h1>
+      <p class="muted">Свой список. Его правит цех и админ, в выдаче выбирается отсюда.</p></div>
+    ${shopTabs("goods")}
+    ${manage ? `<form id="shopGoodForm" class="card wh-journal-form" style="margin-bottom:12px">
+      <label>Название<input class="input" name="name" required /></label>
+      <label>Ед.<input class="input" name="unit" placeholder="шт" /></label>
+      <button class="btn btn-primary" type="submit">Добавить</button>
+    </form>` : ""}
+    <div class="card" style="padding:0;overflow:auto"><table class="data-table">
+      <thead><tr><th>Название</th><th>Ед.</th><th>Статус</th>${manage ? "<th></th>" : ""}</tr></thead>
+      <tbody>${(data.items || []).map((item) => `<tr>
+        <td>${esc(item.name)}</td>
+        <td>${esc(item.unit || "—")}</td>
+        <td>${item.is_active ? "в списке" : "скрыта"}</td>
+        ${manage ? `<td style="white-space:nowrap">
+          <button type="button" class="btn btn-sm btn-secondary" data-shop-good-edit="${esc(item.id)}">Изменить</button>
+          ${item.is_active ? `<button type="button" class="btn btn-sm btn-danger" data-shop-good-hide="${esc(item.id)}">Скрыть</button>` : ""}
+        </td>` : ""}
+      </tr>`).join("") || `<tr><td class="muted" colspan="4">Пока пусто — добавьте первую вещь</td></tr>`}
+      </tbody>
+    </table></div>`;
+  window._shopGoods = data.items || [];
+  bindShopTabs();
+  document.getElementById("shopGoodForm")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = Object.fromEntries(new FormData(event.currentTarget).entries());
+    try {
+      await api("/api/shop/goods", { method: "POST", body: JSON.stringify(body) });
+      toast("Вещь добавлена", "success");
+      renderShopIssue();
+    } catch (e) {
+      toast(e.message || "Не удалось добавить", "error");
+    }
+  });
+  document.querySelectorAll("[data-shop-good-edit]").forEach((button) => {
+    button.addEventListener("click", () => openShopGoodEdit(button.getAttribute("data-shop-good-edit")));
+  });
+  document.querySelectorAll("[data-shop-good-hide]").forEach((button) => {
+    button.addEventListener("click", () => hideShopRow("goods", button.getAttribute("data-shop-good-hide")));
+  });
+}
+
+function openShopGoodEdit(id) {
+  const item = (window._shopGoods || []).find((row) => row.id === id);
+  if (!item) return;
+  openModal(
+    "Вещь",
+    `<form id="shopGoodEdit" class="stack">
+      <label>Название<input class="input" name="name" required value="${esc(item.name || "")}" /></label>
+      <label>Ед.<input class="input" name="unit" value="${esc(item.unit || "")}" /></label>
+      <label class="bom-dept-check"><input type="checkbox" name="is_active" ${item.is_active ? "checked" : ""} /> Показывать в выдаче</label>
+    </form>`,
+    `<button type="button" class="btn btn-secondary" id="shopGoodCancel">Отмена</button>
+     <button type="button" class="btn btn-primary" id="shopGoodSave">Сохранить</button>`
+  );
+  document.getElementById("shopGoodCancel")?.addEventListener("click", closeModal);
+  document.getElementById("shopGoodSave")?.addEventListener("click", async () => {
+    const form = document.getElementById("shopGoodEdit");
+    if (!form?.reportValidity()) return;
+    const raw = Object.fromEntries(new FormData(form).entries());
+    try {
+      await api(`/api/shop/goods/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: raw.name, unit: raw.unit || "", is_active: !!form.querySelector("[name=is_active]")?.checked }),
+      });
+      closeModal();
+      toast("Сохранено", "success");
+      renderShopIssue();
+    } catch (e) {
+      toast(e.message || "Не удалось сохранить", "error");
+    }
+  });
+}
+
+async function renderShopProjects() {
+  const data = await api("/api/shop/projects?all=1");
+  const manage = !!data.can_manage;
+  document.getElementById("pageContent").innerHTML = `
+    <div class="page-head"><h1 class="page-title">Проекты цеха</h1>
+      <p class="muted">Папки со скрина уже в списке. Цех и админ могут добавить ещё.</p></div>
+    ${shopTabs("projects")}
+    ${manage ? `<form id="shopProjectForm" class="card wh-journal-form" style="margin-bottom:12px">
+      <label>Проект<input class="input" name="name" required placeholder="WT26-018_…" /></label>
+      <button class="btn btn-primary" type="submit">Добавить</button>
+    </form>` : ""}
+    <div class="card" style="padding:0;overflow:auto"><table class="data-table">
+      <thead><tr><th>Проект</th><th>Статус</th>${manage ? "<th></th>" : ""}</tr></thead>
+      <tbody>${(data.items || []).map((item) => `<tr>
+        <td><strong>${esc(item.name)}</strong></td>
+        <td>${item.is_active ? "в списке" : "скрыт"}</td>
+        ${manage ? `<td>${item.is_active ? `<button type="button" class="btn btn-sm btn-danger" data-shop-project-hide="${esc(item.id)}">Скрыть</button>` : ""}</td>` : ""}
+      </tr>`).join("") || `<tr><td class="muted" colspan="3">Пока пусто</td></tr>`}
+      </tbody>
+    </table></div>`;
+  bindShopTabs();
+  document.getElementById("shopProjectForm")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = Object.fromEntries(new FormData(event.currentTarget).entries());
+    try {
+      await api("/api/shop/projects", { method: "POST", body: JSON.stringify(body) });
+      toast("Проект добавлен", "success");
+      renderShopIssue();
+    } catch (e) {
+      toast(e.message || "Не удалось добавить", "error");
+    }
+  });
+  document.querySelectorAll("[data-shop-project-hide]").forEach((button) => {
+    button.addEventListener("click", () => hideShopRow("projects", button.getAttribute("data-shop-project-hide")));
+  });
+}
+
+async function hideShopRow(kind, id) {
+  if (!id || !confirm(kind === "goods" ? "Скрыть вещь из выдачи?" : "Скрыть проект из выдачи?")) return;
+  try {
+    await api(`/api/shop/${kind}/${id}`, { method: "DELETE" });
+    toast("Скрыто", "success");
+    renderShopIssue();
+  } catch (e) {
+    toast(e.message || "Не удалось скрыть", "error");
+  }
+}
+
+async function renderStock() {
+  installCatalogSuggest();
+  document.getElementById("pageTitle").textContent = "Остатки";
+  document.getElementById("headerActions").innerHTML = "";
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  if (currentUser && currentUser.can_stock == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+      renderNav();
+    } catch (_e) { /* ignore */ }
+  }
+  try {
+    const data = await api(`/api/stock${window._stockQuery ? `?q=${encodeURIComponent(window._stockQuery)}` : ""}`);
+    const items = data.items || [];
+    document.getElementById("pageContent").innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">Остатки</h1>
+          <p class="page-subtitle muted">Свободно можно выдать. Изолировано ждёт решения. Выдано — ещё не вернулось.</p>
+        </div>
+      </div>
+      <input id="stockSearch" class="input" type="search" placeholder="Название, номер, поставщик" value="${esc(window._stockQuery || "")}" style="max-width:420px;margin-bottom:12px" />
+      <div class="card" style="padding:0;overflow:auto"><table class="data-table">
+        <thead><tr><th>Товар</th><th>№ детали</th><th>Поставщик</th><th>Свободно</th><th>Изолировано</th><th>Выдано</th></tr></thead>
+        <tbody>${items.map((item) => `<tr style="cursor:pointer" data-stock="${esc(item.id)}">
+          <td>${esc(item.name || "—")}</td>
+          <td>${esc(item.part_number || "—")}</td>
+          <td>${esc(item.supplier_name || "цех")}</td>
+          <td>${esc(item.free_qty)} ${esc(item.unit || "")}</td>
+          <td>${esc(item.hold_qty)}</td>
+          <td>${esc(item.issued_qty)}</td>
+        </tr>`).join("") || `<tr><td class="muted" colspan="6">Остатков пока нет</td></tr>`}</tbody>
+      </table></div>`;
+    document.getElementById("stockSearch")?.addEventListener("input", (event) => {
+      window._stockQuery = event.target.value.trim();
+      window._stockRefocus = true;
+      clearTimeout(window._stockSearchTimer);
+      window._stockSearchTimer = setTimeout(renderStock, 200);
+    });
+    if (window._stockRefocus) {
+      const box = document.getElementById("stockSearch");
+      box?.focus();
+      const end = box?.value.length || 0;
+      box?.setSelectionRange(end, end);
+      window._stockRefocus = false;
+    }
+    document.querySelectorAll("[data-stock]").forEach((row) => {
+      row.addEventListener("click", () => openStockHistory(row.getAttribute("data-stock")));
+    });
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
+  }
+}
+
+async function openStockHistory(pileId) {
+  if (!pileId) return;
+  try {
+    const data = await api(`/api/stock/${pileId}`);
+    const item = data.item || {};
+    const moves = data.moves || [];
+    openModal(
+      item.name || "Остаток",
+      `<p class="muted" style="margin-top:0">${esc(item.part_number || "")}${item.supplier_name ? ` · ${esc(item.supplier_name)}` : " · цех"}</p>
+       <p>Свободно ${esc(item.free_qty)} · изолировано ${esc(item.hold_qty)} · выдано ${esc(item.issued_qty)}</p>
+       <div class="table-wrap"><table class="data-table"><thead><tr><th>Когда</th><th>Что</th><th>Кол-во</th><th>Документ</th></tr></thead>
+       <tbody>${moves.map((move) => `<tr>
+         <td>${esc(formatDocDate(move.created_at))}</td>
+         <td>${esc(move.kind_label || move.kind)}</td>
+         <td>${esc(move.qty)}</td>
+         <td>${esc([move.source_number, move.project].filter(Boolean).join(" · ") || "—")}</td>
+       </tr>`).join("") || `<tr><td class="muted" colspan="4">Движений нет</td></tr>`}</tbody></table></div>`,
+      `<button type="button" class="btn btn-secondary" id="stockHistClose">Закрыть</button>`
+    );
+    document.getElementById("stockHistClose")?.addEventListener("click", closeModal);
+  } catch (e) {
+    toast(e.message || "Не удалось открыть историю", "error");
+  }
+}
+
+installCatalogSuggest();
+
+function icDateLabel(iso) {
+  const match = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return match ? `${match[3]}.${match[2]}.${match[1]}` : "—";
+}
+
+function icStatusBadge(status) {
+  const map = { draft: "pill-muted", await_warehouse: "pill-warn", closed: "pill-ok" };
+  const labels = { draft: "Черновик", await_warehouse: "У склада", closed: "Подписан складом" };
+  return `<span class="pill ${map[status] || "pill-muted"}">${esc(labels[status] || status || "")}</span>`;
+}
+
+function icInboxCard(r) {
+  const stage = itemStageGroup(r);
+  const search = esc([r.number, r.title, r.invoice_no, r.initiator_name].filter(Boolean).join(" "));
+  return `<article class="req-card req-card-ic req-card-compact req-card--${esc(stage)}" role="link" tabindex="0" data-search="${search}" data-pending="${r.my_pending ? "1" : "0"}" data-stage="${esc(stage)}" onclick="navigate('#ic/${r.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();navigate('#ic/${r.id}')}">
+    <div class="req-card-top">
+      <span class="req-number">${esc(r.number)}</span>
+      ${r.my_pending ? `<span class="pill pill-warn">ждёт вас</span>` : ""}
+    </div>
+    <div class="req-title">${esc(r.title || "Входной контроль")}</div>
+    <div class="req-meta">${esc([r.initiator_name, r.invoice_no].filter(Boolean).join(" · "))}</div>
+  </article>`;
+}
+
+async function renderIcBoard() {
+  document.getElementById("pageTitle").textContent = "Входной контроль";
+  document.getElementById("headerActions").innerHTML = "";
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  if (currentUser && currentUser.can_ic == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+      renderNav();
+    } catch (_e) { /* ignore */ }
+  }
+  try {
+    const data = await api("/api/ic");
+    const items = data.items || [];
+    document.getElementById("headerActions").innerHTML = data.can_create
+      ? `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#ic/new')">+ Новый</button>`
+      : "";
+    document.getElementById("pageContent").innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">Входной контроль</h1>
+          <p class="page-subtitle muted">ОТК заполняет список передачи. Склад видит документ, подписывает начальник склада.</p>
+        </div>
+        ${data.can_create ? `<button type="button" class="btn btn-primary" onclick="navigate('#ic/new')">+ Новый</button>` : ""}
+      </div>
+      <input id="icSearch" class="input" type="search" placeholder="Поиск по проекту, инвойсу, номеру" value="${esc(window._icSearch || "")}" style="max-width:420px;margin-bottom:12px" />
+      <div id="icList"></div>`;
+    const paint = () => {
+      const box = document.getElementById("icList");
+      const query = String(document.getElementById("icSearch")?.value || "").trim().toLowerCase();
+      window._icSearch = document.getElementById("icSearch")?.value || "";
+      const rows = query
+        ? items.filter((row) => [row.number, row.project_name, row.project_number, row.supplier, row.invoice_no, row.inspector?.display_name]
+          .join(" ").toLowerCase().includes(query))
+        : items;
+      if (!box) return;
+      box.innerHTML = rows.length
+        ? `<div class="card" style="padding:0;overflow:auto"><table class="data-table">
+            <thead><tr><th>Номер</th><th>Проект</th><th>Инвойс</th><th>Представитель ОТК</th><th>Дата</th><th>Статус</th><th></th></tr></thead>
+            <tbody>${rows.map((row) => `<tr style="cursor:pointer" onclick="navigate('#ic/${row.id}')">
+              <td>${esc(row.number)}</td>
+              <td>${esc(row.project_name || "—")}<div class="muted">${esc(row.project_number || "")}</div></td>
+              <td>${esc(row.invoice_no || "—")}<div class="muted">${esc(row.supplier || "")}</div></td>
+              <td>${esc(row.inspector?.short_name || row.inspector?.display_name || "—")}</td>
+              <td>${esc(icDateLabel(row.inspection_date))}</td>
+              <td>${icStatusBadge(row.status)}</td>
+              <td><button type="button" class="btn btn-link btn-sm" data-ic-download="${esc(row.id)}" data-ic-number="${esc(row.number)}">Word</button></td>
+            </tr>`).join("")}</tbody>
+          </table></div>`
+        : `<div class="empty-state card"><p>${query ? "Ничего не найдено" : "Документов пока нет"}</p></div>`;
+    };
+    document.getElementById("icSearch")?.addEventListener("input", paint);
+    paint();
+    document.getElementById("icList")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-ic-download]");
+      if (!btn) return;
+      event.preventDefault();
+      event.stopPropagation();
+      downloadIc(btn.dataset.icDownload, btn.dataset.icNumber);
+    }, true);
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML =
+      `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
+  }
+}
+
+function icReadLines() {
+  return [...document.querySelectorAll("#icLines tr")].map((tr) => {
+    const value = (key) => tr.querySelector(`[data-k="${key}"]`)?.value?.trim() || "";
+    return {
+      description: value("description"),
+      part_number: value("part_number"),
+      unit: value("unit"),
+      invoice_qty: value("invoice_qty"),
+      actual_qty: value("actual_qty"),
+      transfer_qty: value("transfer_qty"),
+      hold_qty: value("hold_qty"),
+    };
+  }).filter((line) => Object.values(line).some(Boolean));
+}
+
+function icLineHtml(line, editable) {
+  const cell = (key, placeholder) => editable
+    ? `<input class="input" data-k="${key}" value="${esc(line?.[key] || "")}" placeholder="${placeholder}" autocomplete="off" />`
+    : esc(line?.[key] || "—");
+  return `<tr>
+    <td>${cell("description", "Из списка или новое")}</td>
+    <td>${cell("part_number", "№ из списка")}</td>
+    <td>${cell("unit", "шт")}</td>
+    <td>${cell("invoice_qty", "0")}</td>
+    <td>${cell("actual_qty", "0")}</td>
+    <td>${cell("transfer_qty", "0")}</td>
+    <td>${cell("hold_qty", "0")}</td>
+    ${editable ? `<td><button type="button" class="btn btn-link btn-sm" data-ic-remove>×</button></td>` : ""}
+  </tr>`;
+}
+
+function icBindLineRemoves() {
+  document.querySelectorAll("[data-ic-remove]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      btn.closest("tr")?.remove();
+    });
+  });
+}
+
+async function renderIcEditor(id) {
+  if (!id || id === "new") {
+    if (window._icCreating) return;
+    window._icCreating = true;
+    try {
+      const created = await api("/api/ic", { method: "POST", body: "{}" });
+      navigate(`#ic/${created.id}`);
+    } catch (e) {
+      toast(e.message || "Не удалось создать", "error");
+      navigate("#ic");
+    } finally {
+      window._icCreating = false;
+    }
+    return;
+  }
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  try {
+    const doc = await api(`/api/ic/${id}`);
+    const editable = !!doc.can_edit;
+    const head = doc.warehouse_head || {};
+    const signed = !!doc.warehouse_signed;
+    document.getElementById("pageTitle").textContent = doc.number;
+    document.getElementById("headerActions").innerHTML = `
+      <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#ic')">← К списку</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="icDownload">Скачать Word</button>`;
+    const lines = doc.lines?.length ? doc.lines : (editable ? [{}] : []);
+    document.getElementById("pageContent").innerHTML = `
+      <div class="card form-stack" style="padding:16px">
+        <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between">
+          <div>
+            <div class="muted">Список передачи материалов</div>
+            <h2 style="margin:0">${esc(doc.number)}</h2>
+            <div style="margin-top:6px">${icStatusBadge(doc.status)}</div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <label class="field"><span>Наименование проекта</span>
+            <input class="input" id="icProjectName" value="${esc(doc.project_name || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>Номер проекта</span>
+            <input class="input" id="icProjectNumber" value="${esc(doc.project_number || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>Поставщик</span>
+            <input class="input" id="icSupplier" value="${esc(doc.supplier || "")}" placeholder="Из списка или новый" autocomplete="off" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>Инвойс</span>
+            <input class="input" id="icInvoice" value="${esc(doc.invoice_no || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>Дата проверки</span>
+            <input class="input" value="${esc(icDateLabel(doc.inspection_date))}" disabled /></label>
+          <label class="field"><span>ФИО представителя ОТК</span>
+            <input class="input" value="${esc(doc.inspector?.display_name || "")}" disabled /></label>
+        </div>
+        <div style="overflow:auto">
+          <table class="data-table">
+            <thead><tr>
+              <th>Описание</th><th>№ детали</th><th>Ед.</th><th>Кол-во</th><th>Факт</th><th>На склад</th><th>Изолировать</th>
+              ${editable ? "<th></th>" : ""}
+            </tr></thead>
+            <tbody id="icLines">${lines.map((line) => icLineHtml(line, editable)).join("")}</tbody>
+          </table>
+        </div>
+        ${editable ? `<button type="button" class="btn btn-secondary btn-sm" id="icAddLine">+ Строка</button>` : ""}
+        <label class="field"><span>Примечания</span>
+          <textarea class="input" id="icRemarks" rows="3" ${editable ? "" : "disabled"}>${esc(doc.remarks || "")}</textarea></label>
+        <div class="card" style="padding:12px;background:var(--surface-muted,#f6f7f9)">
+          <p style="margin:0 0 6px">Выдан ответственному лицу: <strong>${esc(head.display_name || head.short_name || "—")}</strong></p>
+          <p style="margin:0 0 6px">Подпись: ${sigMarkHtml(head.short_name || head.display_name || "", signed)}</p>
+          <p class="muted" style="margin:0">Дата: ${signed ? formatDocDate(doc.warehouse_signed_at) : "—"}</p>
+        </div>
+        <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn btn-secondary" id="icDownloadForm">Скачать Word</button>
+          ${editable ? `<button type="button" class="btn btn-secondary" id="icSave">Сохранить</button>` : ""}
+          ${doc.can_submit ? `<button type="button" class="btn btn-primary" id="icSubmit">Отправить на склад</button>` : ""}
+          ${doc.can_sign ? `<button type="button" class="btn btn-primary" id="icSign">Согласовать</button>` : ""}
+          ${doc.can_delete ? `<button type="button" class="btn btn-danger" id="icDelete">${doc.status === "draft" ? "Удалить черновик" : "Удалить"}</button>` : ""}
+        </div>
+      </div>`;
+    icBindLineRemoves();
+    document.getElementById("icAddLine")?.addEventListener("click", () => {
+      document.getElementById("icLines")?.insertAdjacentHTML("beforeend", icLineHtml({}, true));
+      icBindLineRemoves();
+    });
+    const pullDocx = () => downloadIc(doc.id, doc.number);
+    document.getElementById("icDownload")?.addEventListener("click", pullDocx);
+    document.getElementById("icDownloadForm")?.addEventListener("click", pullDocx);
+    document.getElementById("icSave")?.addEventListener("click", () => saveIc(doc.id, false));
+    document.getElementById("icSubmit")?.addEventListener("click", () => saveIc(doc.id, true));
+    document.getElementById("icSign")?.addEventListener("click", () => signIc(doc.id));
+    document.getElementById("icDelete")?.addEventListener("click", () => deleteIc(doc.id, doc.number, doc.status));
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+    navigate("#ic");
+  }
+}
+
+function icPayload() {
+  return {
+    project_name: document.getElementById("icProjectName")?.value || "",
+    project_number: document.getElementById("icProjectNumber")?.value || "",
+    supplier: document.getElementById("icSupplier")?.value || "",
+    invoice_no: document.getElementById("icInvoice")?.value || "",
+    remarks: document.getElementById("icRemarks")?.value || "",
+    lines: icReadLines(),
+  };
+}
+
+async function downloadIc(id, number) {
+  try {
+    const nameInput = document.getElementById("icProjectName");
+    if (nameInput && !nameInput.disabled) {
+      await api(`/api/ic/${id}`, { method: "PATCH", body: JSON.stringify(icPayload()) });
+    }
+    await downloadBlob(`/api/ic/${id}/export.docx`, `${number || "входной-контроль"}.docx`);
+  } catch (e) {
+    toast(e.message || "Не удалось скачать", "error");
+  }
+}
+
+async function deleteIc(id, number, status) {
+  const draft = !status || status === "draft";
+  const question = draft
+    ? `Удалить черновик ${number || ""}?`
+    : `Удалить ${number || "входной контроль"}? Документ исчезнет из списка. Если товар уже пришёл на склад, это количество спишется обратно.`;
+  if (!await confirmModal(question, "Удалить", true)) return;
+  try {
+    await api(`/api/ic/${id}`, { method: "DELETE" });
+    toast(draft ? "Черновик удалён" : "Входной контроль удалён", "success");
+    navigate("#ic");
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function saveIc(id, submit) {
+  try {
+    await api(`/api/ic/${id}`, { method: "PATCH", body: JSON.stringify(icPayload()) });
+    if (submit) {
+      await api(`/api/ic/${id}/submit`, { method: "POST", body: "{}" });
+      toast("Отправлено на склад", "success");
+    } else {
+      toast("Сохранено", "success");
+    }
+    renderIcEditor(id);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function signIc(id) {
+  if (!await confirmModal("Подписать список передачи? Дата подставится автоматически.", "Согласовать")) return;
+  try {
+    await api(`/api/ic/${id}/sign`, { method: "POST", body: "{}" });
+    toast("Подписано", "success");
+    renderIcEditor(id);
+  } catch (e) {
+    toast(e.message || "Не удалось подписать", "error");
+  }
+}
+
+function ppStatusBadge(status) {
+  const label = status === "signed" ? "Подписан" : "Черновик";
+  const cls = status === "signed" ? "pill-ok" : "pill-muted";
+  return `<span class="pill ${cls}">${esc(label)}</span>`;
+}
+
+function ppDateLabel(iso) {
+  if (!iso) return "—";
+  const d = String(iso).slice(0, 10);
+  const parts = d.split("-");
+  return parts.length === 3 ? `${parts[2]}.${parts[1]}.${parts[0]}` : d;
+}
+
+function ppStageSelect(id, value, editable) {
+  const opts = [
+    ["", "— не выбран —"],
+    ["passed", "Пройден"],
+    ["failed", "Не пройден"],
+  ];
+  if (!editable) {
+    const map = { passed: "Пройден", failed: "Не пройден" };
+    return esc(map[value] || "—");
+  }
+  return `<select class="select" id="${id}">${opts.map(([v, l]) =>
+    `<option value="${esc(v)}"${value === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+}
+
+async function renderPpBoard() {
+  document.getElementById("pageTitle").textContent = "Паспорт изделия";
+  document.getElementById("headerActions").innerHTML = "";
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  if (currentUser && currentUser.can_pp == null) {
+    try {
+      const me = await api("/api/auth/me");
+      Object.assign(currentUser, me);
+      renderNav();
+    } catch (_e) { /* ignore */ }
+  }
+  if (!canAccessPpNav()) {
+    document.getElementById("pageContent").innerHTML =
+      `<div class="card"><h3>Нет доступа</h3><p class="muted">Паспорт изделия доступен ОТК, руководству и админу.</p></div>`;
+    return;
+  }
+  try {
+    const data = await api("/api/pp");
+    const items = data.items || [];
+    document.getElementById("headerActions").innerHTML = data.can_create
+      ? `<button type="button" class="btn btn-primary btn-sm" onclick="navigate('#pp/new')">+ Новый</button>`
+      : "";
+    document.getElementById("pageContent").innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">Паспорт изделия</h1>
+          <p class="page-subtitle muted">Запись о контроле и выпуске продукции. Заполняет и подписывает ОТК.</p>
+        </div>
+        ${data.can_create ? `<button type="button" class="btn btn-primary" onclick="navigate('#pp/new')">+ Новый</button>` : ""}
+      </div>
+      <input id="ppSearch" class="input" type="search" placeholder="Поиск по номеру, изделию, серийнику, чертежу"
+        value="${esc(window._ppSearch || "")}" style="max-width:420px;margin-bottom:12px" />
+      <div id="ppList"></div>`;
+    const paint = () => {
+      const box = document.getElementById("ppList");
+      const query = String(document.getElementById("ppSearch")?.value || "").trim().toLowerCase();
+      window._ppSearch = document.getElementById("ppSearch")?.value || "";
+      const rows = query
+        ? items.filter((row) => [
+          row.number, row.product_name, row.part_number, row.serial_number,
+          row.drawing_no, row.work_order, row.inspector?.display_name,
+        ].join(" ").toLowerCase().includes(query))
+        : items;
+      if (!box) return;
+      box.innerHTML = rows.length
+        ? `<div class="card" style="padding:0;overflow:auto"><table class="data-table">
+            <thead><tr><th>Номер</th><th>Изделие</th><th>Серийный №</th><th>Заполнил</th><th>Дата</th><th>Статус</th><th></th></tr></thead>
+            <tbody>${rows.map((row) => `<tr style="cursor:pointer" onclick="navigate('#pp/${row.id}')">
+              <td>${esc(row.number)}</td>
+              <td>${esc(row.product_name || "—")}<div class="muted">${esc(row.part_number || "")}</div></td>
+              <td>${esc(row.serial_number || "—")}</td>
+              <td>${esc(row.inspector?.short_name || row.inspector?.display_name || "—")}</td>
+              <td>${esc(ppDateLabel(row.inspection_date || (row.signed_at || "").slice(0, 10)))}</td>
+              <td>${ppStatusBadge(row.status)}</td>
+              <td><button type="button" class="btn btn-link btn-sm" data-pp-download="${esc(row.id)}" data-pp-number="${esc(row.number)}">Word</button></td>
+            </tr>`).join("")}</tbody>
+          </table></div>`
+        : `<div class="empty-state card"><p>${query ? "Ничего не найдено" : "Паспортов пока нет"}</p></div>`;
+    };
+    document.getElementById("ppSearch")?.addEventListener("input", paint);
+    paint();
+    document.getElementById("ppList")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-pp-download]");
+      if (!btn) return;
+      event.preventDefault();
+      event.stopPropagation();
+      downloadPp(btn.dataset.ppDownload, btn.dataset.ppNumber);
+    }, true);
+  } catch (e) {
+    document.getElementById("pageContent").innerHTML =
+      `<div class="card"><p class="muted">${esc(e.message || "Ошибка")}</p></div>`;
+  }
+}
+
+function ppPayload() {
+  return {
+    product_name: document.getElementById("ppProductName")?.value || "",
+    part_number: document.getElementById("ppPartNumber")?.value || "",
+    serial_number: document.getElementById("ppSerial")?.value || "",
+    work_order: document.getElementById("ppWorkOrder")?.value || "",
+    drawing_no: document.getElementById("ppDrawingNo")?.value || "",
+    drawing_rev: document.getElementById("ppDrawingRev")?.value || "",
+    mk_status: document.getElementById("ppMkStatus")?.value || "",
+    mk_protocol: document.getElementById("ppMkProtocol")?.value || "",
+    visual_status: document.getElementById("ppVisualStatus")?.value || "",
+    visual_protocol: document.getElementById("ppVisualProtocol")?.value || "",
+    inprocess_status: document.getElementById("ppInprocessStatus")?.value || "",
+    inprocess_protocol: document.getElementById("ppInprocessProtocol")?.value || "",
+    final_status: document.getElementById("ppFinalStatus")?.value || "",
+    final_protocol: document.getElementById("ppFinalProtocol")?.value || "",
+    signer_position: document.getElementById("ppPosition")?.value || "",
+  };
+}
+
+async function renderPpEditor(id) {
+  if (!id || id === "new") {
+    if (window._ppCreating) return;
+    window._ppCreating = true;
+    try {
+      const created = await api("/api/pp", { method: "POST", body: "{}" });
+      navigate(`#pp/${created.id}`);
+    } catch (e) {
+      toast(e.message || "Не удалось создать", "error");
+      navigate("#pp");
+    } finally {
+      window._ppCreating = false;
+    }
+    return;
+  }
+  document.getElementById("pageContent").innerHTML = `<div class="card"><p class="muted">Загрузка…</p></div>`;
+  try {
+    const doc = await api(`/api/pp/${id}`);
+    const editable = !!doc.can_edit;
+    const signed = doc.status === "signed";
+    const inspector = doc.inspector || {};
+    document.getElementById("pageTitle").textContent = doc.number;
+    document.getElementById("headerActions").innerHTML = `
+      <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('#pp')">← К списку</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="ppDownload">Скачать Word</button>`;
+    const stageRow = (label, statusId, protocolId, statusVal, protocolVal) => `
+      <tr>
+        <td>${esc(label)}</td>
+        <td>${ppStageSelect(statusId, statusVal || "", editable)}</td>
+        <td>${editable
+          ? `<input class="input" id="${protocolId}" value="${esc(protocolVal || "")}" placeholder="№ протокола / записи" />`
+          : esc(protocolVal || "—")}</td>
+      </tr>`;
+    document.getElementById("pageContent").innerHTML = `
+      <div class="card form-stack" style="padding:16px">
+        <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between">
+          <div>
+            <div class="muted">Запись о контроле и выпуске продукции</div>
+            <h2 style="margin:0">${esc(doc.number)}</h2>
+            <div style="margin-top:6px">${ppStatusBadge(doc.status)}</div>
+          </div>
+        </div>
+        <h3 class="card-title" style="margin:8px 0 0">Регистрация</h3>
+        <div class="grid-2">
+          <label class="field"><span>Название продукции</span>
+            <input class="input" id="ppProductName" value="${esc(doc.product_name || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>Номер продукции / Part number</span>
+            <input class="input" id="ppPartNumber" value="${esc(doc.part_number || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>Серийный номер</span>
+            <input class="input" id="ppSerial" value="${esc(doc.serial_number || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>Производственный заказ / Work Order</span>
+            <input class="input" id="ppWorkOrder" value="${esc(doc.work_order || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>№ чертежа (КД)</span>
+            <input class="input" id="ppDrawingNo" value="${esc(doc.drawing_no || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>Ревизия чертежа</span>
+            <input class="input" id="ppDrawingRev" value="${esc(doc.drawing_rev || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field"><span>Дата проверки</span>
+            <input class="input" value="${esc(signed ? ppDateLabel(doc.inspection_date) : "поставится при подписи")}" disabled /></label>
+          <label class="field"><span>ФИО заполнившего</span>
+            <input class="input" value="${esc(inspector.display_name || inspector.short_name || "")}" disabled /></label>
+        </div>
+        <h3 class="card-title" style="margin:8px 0 0">Контроль качества</h3>
+        <div style="overflow:auto">
+          <table class="data-table">
+            <thead><tr><th>Этап проверки</th><th>Статус</th><th>№ протокола / записи</th></tr></thead>
+            <tbody>
+              ${stageRow("МК Тест / MK Test", "ppMkStatus", "ppMkProtocol", doc.mk_status, doc.mk_protocol)}
+              ${stageRow("Визуальный контроль", "ppVisualStatus", "ppVisualProtocol", doc.visual_status, doc.visual_protocol)}
+              ${stageRow("Промежуточный контроль", "ppInprocessStatus", "ppInprocessProtocol", doc.inprocess_status, doc.inprocess_protocol)}
+              ${stageRow("Финальный контроль", "ppFinalStatus", "ppFinalProtocol", doc.final_status, doc.final_protocol)}
+            </tbody>
+          </table>
+        </div>
+        <h3 class="card-title" style="margin:8px 0 0">Разрешение на выпуск</h3>
+        <div class="card" style="padding:12px;background:var(--surface-muted,#f6f7f9)">
+          <label class="field"><span>Должность</span>
+            <input class="input" id="ppPosition" value="${esc(doc.signer_position || inspector.job_title || "")}" ${editable ? "" : "disabled"} /></label>
+          <p style="margin:10px 0 6px">Ф.И.О.: <strong>${esc(inspector.display_name || inspector.short_name || "—")}</strong></p>
+          <p style="margin:0 0 6px">Подпись: ${sigMarkHtml(inspector.short_name || inspector.display_name || "", signed)}</p>
+          <p class="muted" style="margin:0">Дата: ${signed ? ppDateLabel(doc.inspection_date || (doc.signed_at || "").slice(0, 10)) : "—"}</p>
+        </div>
+        <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn btn-secondary" id="ppDownloadForm">Скачать Word</button>
+          ${editable ? `<button type="button" class="btn btn-secondary" id="ppSave">Сохранить</button>` : ""}
+          ${doc.can_sign ? `<button type="button" class="btn btn-primary" id="ppSign">Подписать и закрыть</button>` : ""}
+          ${doc.can_delete ? `<button type="button" class="btn btn-danger" id="ppDelete">Удалить черновик</button>` : ""}
+        </div>
+      </div>`;
+    const pullDocx = () => downloadPp(doc.id, doc.number);
+    document.getElementById("ppDownload")?.addEventListener("click", pullDocx);
+    document.getElementById("ppDownloadForm")?.addEventListener("click", pullDocx);
+    document.getElementById("ppSave")?.addEventListener("click", () => savePp(doc.id, false));
+    document.getElementById("ppSign")?.addEventListener("click", () => savePp(doc.id, true));
+    document.getElementById("ppDelete")?.addEventListener("click", () => deletePp(doc.id, doc.number));
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+    navigate("#pp");
+  }
+}
+
+async function downloadPp(id, number) {
+  try {
+    const nameInput = document.getElementById("ppProductName");
+    if (nameInput && !nameInput.disabled) {
+      await api(`/api/pp/${id}`, { method: "PATCH", body: JSON.stringify(ppPayload()) });
+    }
+    await downloadBlob(`/api/pp/${id}/export.docx`, `${number || "паспорт-изделия"}.docx`);
+  } catch (e) {
+    toast(e.message || "Не удалось скачать", "error");
+  }
+}
+
+async function deletePp(id, number) {
+  if (!await confirmModal(`Удалить черновик ${number || ""}?`, "Удалить", true)) return;
+  try {
+    await api(`/api/pp/${id}`, { method: "DELETE" });
+    toast("Черновик удалён", "success");
+    navigate("#pp");
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
+async function savePp(id, sign) {
+  try {
+    await api(`/api/pp/${id}`, { method: "PATCH", body: JSON.stringify(ppPayload()) });
+    if (sign) {
+      if (!await confirmModal("Подписать паспорт? Дата и подпись проставятся автоматически.", "Подписать")) return;
+      await api(`/api/pp/${id}/sign`, { method: "POST", body: "{}" });
+      toast("Паспорт подписан", "success");
+    } else {
+      toast("Сохранено", "success");
+    }
+    renderPpEditor(id);
+  } catch (e) {
+    toast(e.message || "Ошибка", "error");
+  }
+}
+
 function notifTargetHash(n) {
   if (n.entity_type === "request" && n.entity_id) return `#request/${n.entity_id}`;
   if (n.entity_type === "planner_task" && n.entity_id) return `#planner`;
@@ -17773,6 +23670,11 @@ function notifTargetHash(n) {
   if (n.entity_type === "wh" && n.entity_id) return `#wh/${n.entity_id}`;
   if (n.entity_type === "ts" && n.entity_id) return `#ts/${n.entity_id}`;
   if (n.entity_type === "ack" && n.entity_id) return `#ack/${n.entity_id}`;
+  if (n.entity_type === "ic" && n.entity_id) return `#ic/${n.entity_id}`;
+  if (n.entity_type === "ecp" && n.entity_id) return `#ecp/${n.entity_id}`;
+  if (n.entity_type === "devcon" && n.entity_id) return `#devcon/${n.entity_id}`;
+  if (n.entity_type === "ta" && n.entity_id) return `#ta/${n.entity_id}`;
+  if (n.entity_type === "meeting" && n.entity_id) return `#meeting/${n.entity_id}`;
   if (n.entity_type === "chat" && n.entity_id) {
     return "#chat";
   }
@@ -17791,6 +23693,10 @@ function notifLinkLabel(n) {
     case "dwg": return "Открыть чертёж";
     case "rw": return "Открыть Rework";
     case "ack": return "Открыть лист ознакомления";
+    case "ecp": return "Открыть ECP";
+    case "devcon": return "Открыть DEV-CON";
+    case "ta": return "Открыть акт";
+    case "meeting": return "Открыть собрание";
     case "ts": return "Открыть техподдержку";
     case "chat": return "Открыть чат";
     case "project": return "Открыть проект";
@@ -17799,19 +23705,44 @@ function notifLinkLabel(n) {
   }
 }
 
+function notifEventsHtml(n) {
+  const events = Array.isArray(n.events) ? n.events : [];
+  if (events.length <= 1) {
+    return n.body ? `<div class="notif-text">${esc(n.body)}</div>` : "";
+  }
+  const rows = events.slice(0, 8).map((ev) => {
+    const meta = notifTypeMeta(ev.type || n.type);
+    return `<li class="notif-event">
+      <time class="notif-event-time">${esc(formatNotifDate(ev.at || n.updated_at || n.created_at))}</time>
+      <div class="notif-event-main">
+        <span class="notif-event-kind">${esc(meta.label)}</span>
+        <span class="notif-event-title">${esc(ev.title || n.title)}</span>
+        ${ev.body ? `<span class="notif-event-body">${esc(ev.body)}</span>` : ""}
+      </div>
+    </li>`;
+  }).join("");
+  const more = events.length > 8 ? `<li class="notif-event notif-event-more muted">ещё ${events.length - 8}…</li>` : "";
+  return `<details class="notif-events" onclick="event.stopPropagation()">
+    <summary class="notif-events-summary">${events.length} событий · развернуть</summary>
+    <ul class="notif-events-list">${rows}${more}</ul>
+  </details>`;
+}
+
 function notificationItemHtml(n) {
   const meta = notifTypeMeta(n.type);
   const target = notifTargetHash(n);
   const unread = !n.is_read;
+  const count = Number(n.event_count || (n.events || []).length || 1);
+  const when = n.updated_at || n.created_at;
   return `<article class="notif-item${unread ? " notif-unread" : ""}" data-id="${n.id}">
     <div class="notif-icon notif-tone-${meta.tone}">${meta.icon}</div>
     <button type="button" class="notif-body" onclick="openNotification('${n.id}')">
       <div class="notif-top">
-        <span class="notif-kind">${esc(meta.label)}</span>
-        <time class="notif-time">${formatNotifDate(n.created_at)}</time>
+        <span class="notif-kind">${esc(meta.label)}${count > 1 ? ` · ${count}` : ""}</span>
+        <time class="notif-time">${formatNotifDate(when)}</time>
       </div>
       <div class="notif-title">${esc(n.title)}</div>
-      ${n.body ? `<div class="notif-text">${esc(n.body)}</div>` : ""}
+      ${notifEventsHtml(n)}
       ${target ? `<div class="notif-link-hint">${esc(notifLinkLabel(n))} →</div>` : ""}
     </button>
     ${unread ? `<button type="button" class="notif-read-btn" title="Отметить прочитанным" onclick="event.stopPropagation();markNotificationRead('${n.id}')">✓</button>` : ""}
@@ -17933,8 +23864,65 @@ function reportTable(rows, section) {
     <tbody>${rows.map(row => `<tr>${columns.map(([key]) => `<td>${row[key] == null ? "—" : esc(String(row[key]))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 
+function deptWorkloadReportHtml(data) {
+  const kinds = data.summary?.by_kind || [];
+  const kindCols = kinds.map((k) => [k.kind, k.label]);
+  const employees = data.employees || [];
+  const items = data.items || [];
+  const summaryTable = employees.length
+    ? `<div class="table-wrap"><table class="table"><thead><tr>
+        <th>Сотрудник</th><th>Должность</th><th>Отдел</th><th>Всего</th>
+        ${kindCols.map(([, label]) => `<th>${esc(label)}</th>`).join("")}
+      </tr></thead><tbody>
+        ${employees.map((row) => `<tr>
+          <td>${esc(row.name)}</td>
+          <td>${esc(row.job_title || "—")}</td>
+          <td>${esc(row.department || "—")}</td>
+          <td>${row.total}</td>
+          ${kindCols.map(([key]) => `<td>${row[key] || 0}</td>`).join("")}
+        </tr>`).join("")}
+      </tbody></table></div>`
+    : `<div class="empty-state"><p>В выбранных отделах нет сотрудников</p></div>`;
+  const detail = items.length
+    ? `<h3 style="margin:16px 0 8px">Назначения</h3>
+      <div class="table-wrap"><table class="table"><thead><tr>
+        <th>Сотрудник</th><th>Отдел</th><th>Форма</th><th>Номер</th><th>Роль</th><th>Статус</th><th>Тема</th>
+      </tr></thead><tbody>
+        ${items.map((row) => `<tr>
+          <td>${esc(row.employee)}</td>
+          <td>${esc(row.department || "—")}</td>
+          <td>${esc(row.kind_label || "")}</td>
+          <td>${esc(row.number || "—")}</td>
+          <td>${esc(row.role || "—")}</td>
+          <td>${esc(row.status || "—")}</td>
+          <td>${esc(row.title || "—")}</td>
+        </tr>`).join("")}
+      </tbody></table></div>`
+    : `<p class="muted" style="margin-top:12px">Активных назначений нет.</p>`;
+  return summaryTable + detail;
+}
+
 async function loadReports() {
   const section = sessionStorage.getItem("reportSection") || "departments";
+  if (section === "deptload") {
+    const params = new URLSearchParams();
+    const department = document.getElementById("reportDepartment")?.value;
+    if (department) params.set("department_id", department);
+    const data = await api(`/api/reports/department-workload?${params}`);
+    window._pageAiData = { kind: "reports", section, summary: data.summary, employees: data.employees };
+    const summary = document.getElementById("reportSummary");
+    if (summary) {
+      const kindCells = (data.summary?.by_kind || [])
+        .map((k) => kpiStatCell(k.label, k.count))
+        .join("");
+      summary.innerHTML = `
+        ${kpiStatCell("Сотрудников", data.summary?.employees ?? 0)}
+        ${kpiStatCell("Назначений", data.summary?.assignments ?? 0)}
+        ${kindCells}`;
+    }
+    document.getElementById("reportBody").innerHTML = deptWorkloadReportHtml(data);
+    return;
+  }
   const data = await api(`/api/reports/summary?${reportQuery()}`);
   window._pageAiData = {
     kind: "reports",
@@ -17967,6 +23955,17 @@ async function loadReports() {
 
 async function exportReportCsv() {
   const section = sessionStorage.getItem("reportSection") || "departments";
+  if (section === "deptload") {
+    const params = new URLSearchParams();
+    const department = document.getElementById("reportDepartment")?.value;
+    if (department) params.set("department_id", department);
+    try {
+      await downloadBlob(`/api/reports/department-workload.csv?${params}`, "wireflow-dept-workload.csv");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+    return;
+  }
   const params = reportQuery();
   params.set("section", section);
   try {
@@ -17985,17 +23984,19 @@ async function renderReports() {
   const monthAgo = new Date(today);
   monthAgo.setDate(monthAgo.getDate() - 30);
   const dateValue = d => d.toISOString().slice(0, 10);
-  const tabs = [["departments", "SLA по отделам"], ["types", "SLA по типам"], ["workload", "Нагрузка и KPI"], ["comparison", "Сравнение периодов"]];
+  const tabs = [["departments", "SLA по отделам"], ["types", "SLA по типам"], ["workload", "Нагрузка заявок"], ["deptload", "Нагрузка отдела"], ["comparison", "Сравнение периодов"]];
+  const deptLoad = section === "deptload";
   document.getElementById("headerActions").innerHTML = `<button type="button" class="btn btn-secondary btn-sm" onclick="exportReportCsv()">Экспорт CSV</button>`;
   document.getElementById("pageContent").innerHTML = `
     <div class="kpi-page">
       <div class="kpi-toolbar card">
         <div id="reportSummary" class="kpi-summary-row">Загрузка…</div>
         <div class="kpi-filters">
-          <label>С <input id="reportFrom" class="input" type="date" value="${dateValue(monthAgo)}" /></label>
-          <label>По <input id="reportTo" class="input" type="date" value="${dateValue(today)}" /></label>
+          <label ${deptLoad ? "hidden" : ""}>С <input id="reportFrom" class="input" type="date" value="${dateValue(monthAgo)}" /></label>
+          <label ${deptLoad ? "hidden" : ""}>По <input id="reportTo" class="input" type="date" value="${dateValue(today)}" /></label>
           <select id="reportDepartment" class="select"><option value="">Все отделы</option>${state.departments.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join("")}</select>
-          <select id="reportType" class="select"><option value="">Все типы</option>${state.requestTypes.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select>
+          <select id="reportType" class="select" ${deptLoad ? "hidden" : ""}><option value="">Все типы</option>${state.requestTypes.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select>
+          ${deptLoad ? `<span class="muted">Текущие задачи сотрудников: NCR, чертежи, PR, ПЗ и другие формы.</span>` : ""}
           <button type="button" class="btn btn-primary btn-sm" onclick="loadReports()">Применить</button>
         </div>
       </div>
@@ -18052,12 +24053,15 @@ async function renderRoute() {
     if (hash === "#pr-register" || hash === "#registers/pr") return renderPrRegister();
     if (hash === "#registers/rw") return renderRwRegister();
     if (hash === "#registers/ncr") return renderNcrRegister();
+    if (hash === "#registers/ic") return renderIcRegister();
+    if (hash === "#registers/pp") return renderPpRegister();
     if (hash === "#registers/projects" || hash === "#registers/tech-projects") return renderTechProjectsRegister();
     if (hash === "#registers") return renderRegistersHub();
     if (hash.startsWith("#registers/")) {
       const kind = hash.slice("#registers/".length);
       if (kind === "pr") return renderPrRegister();
       if (kind === "ncr") return renderNcrRegister();
+      if (kind === "pp") return renderPpRegister();
       toast("Этот регистр ещё не подключён", "info");
       return navigate("#registers");
     }
@@ -18100,6 +24104,34 @@ async function renderRoute() {
       const ackId = hash.slice(5);
       return ackId === "new" ? renderAckCreate() : renderAckDetail(ackId);
     }
+    if (hash.startsWith("#otk-datasheets/")) {
+      return renderOtkDatasheetProject(hash.slice("#otk-datasheets/".length));
+    }
+    if (hash.startsWith("#ecp/")) {
+      const ecpId = hash.slice(5);
+      return ecpId === "new" ? renderEcpEditor(null) : renderEcpEditor(ecpId);
+    }
+    if (hash.startsWith("#devcon/")) {
+      const devconId = hash.slice("#devcon/".length);
+      return devconId === "new" ? renderDevconEditor(null) : renderDevconEditor(devconId);
+    }
+    if (hash.startsWith("#ta/")) {
+      const taId = hash.slice(4);
+      return taId === "new" ? renderTaEditor(null) : renderTaEditor(taId);
+    }
+    if (hash.startsWith("#ic/")) {
+      const icId = hash.slice(4);
+      return icId === "new" ? renderIcEditor("new") : renderIcEditor(icId);
+    }
+    if (hash.startsWith("#pp/")) {
+      const ppId = hash.slice(4);
+      return ppId === "new" ? renderPpEditor("new") : renderPpEditor(ppId);
+    }
+    if (hash === "#meetings/new") return renderMeetingForm(null);
+    if (hash.startsWith("#meeting/")) {
+      const rest = hash.slice("#meeting/".length);
+      return rest.endsWith("/edit") ? renderMeetingForm(rest.slice(0, -5)) : renderMeetingDetail(rest);
+    }
     if (hash.startsWith("#new-request/")) {
       const kind = hash.slice("#new-request/".length);
       if (kind === "other") return renderOtherRequest();
@@ -18110,8 +24142,10 @@ async function renderRoute() {
       return navigate("#new-request");
     }
     if (hash.startsWith("#kpi/")) return renderKpiEmployee(hash.slice(5));
+    if (hash.split("?")[0] === "#wh-journal") return renderWhJournal();
     switch (hash) {
       case "#inbox": return renderInbox();
+      case "#statuses": return renderStatuses();
       case "#forms": return renderFormsHub();
       case "#ncr": return renderNcrBoard();
       case "#mr": return renderMrBoard();
@@ -18120,13 +24154,24 @@ async function renderRoute() {
       case "#redline": return renderRedlineBoard();
       case "#rw": return renderRwBoard();
       case "#wh": return renderWhBoard();
+      case "#wh-journal": return renderWhJournal();
+      case "#shop-issue": return renderShopIssue();
+      case "#stock": return renderStock();
+      case "#catalog": return renderCatalog();
       case "#ts": return renderTsBoard();
       case "#ack": return renderAckBoard();
+      case "#otk-datasheets": return renderOtkDatasheets();
+      case "#ecp": return renderEcpBoard();
+      case "#devcon": return renderDevconBoard();
+      case "#ta": return renderTaBoard();
+      case "#ic": return renderIcBoard();
+      case "#pp": return renderPpBoard();
       case "#new-request": return renderCreateRequestPicker();
       case "#kanban": return renderKanban();
       case "#dept-workload": return renderDeptWorkload();
       case "#calendar": return renderCalendar();
       case "#conference": return renderConference();
+      case "#meetings": return renderMeetings();
       case "#people": return renderPeople();
       case "#dashboard": return renderDashboard();
       case "#archive": return renderArchive();
@@ -20186,7 +26231,7 @@ function requestTreeNodeHtml(number, item, depth, canEdit) {
         </div>
         <label class="btn btn-secondary btn-sm pcl-file-add">
           + Файл
-          <input type="file" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.xlsx,.pptx,.txt,.csv,.zip,image/*"
+          <input type="file" multiple hidden accept="${DOC_UPLOAD_ACCEPT_CHAT}"
             onchange="uploadRequestTreeFiles('${number}','${item.id}',this)" />
         </label>
       </div>
@@ -20430,6 +26475,9 @@ function openEditUser(id) {
   openModal(
     "Изменить пользователя",
     `<div class="form-stack">
+      <label class="field"><span>Логин (ник для входа)</span><input id="euLogin" class="input" value="${esc(u.login || "")}" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="фамилия.и"
+        oninput="document.getElementById('euLoginHint').classList.toggle('hidden', this.value.trim().toLowerCase() === ${esc(JSON.stringify(u.login || ""))})"></label>
+      <p id="euLoginHint" class="muted hidden" style="margin:-6px 0 0;font-size:13px">После сохранения входить нужно по новому логину. Пароль прежний, данные и история остаются.</p>
       <label class="field"><span>Фамилия</span><input id="euLastName" class="input" value="${esc(lastName)}" required maxlength="64"></label>
       <label class="field"><span>Имя</span><input id="euFirstName" class="input" value="${esc(firstName)}" required maxlength="64"></label>
       <label class="field"><span>Email</span><input id="euEmail" class="input" type="email" value="${esc(u.email || "")}" maxlength="256" placeholder="name@company.kz"></label>
@@ -20503,6 +26551,10 @@ async function saveEditUser(id) {
   };
   const pass = document.getElementById("euPass").value;
   if (pass) body.password = pass;
+  const prev = state.users.find(x => x.id === id);
+  const login = document.getElementById("euLogin").value.trim().toLowerCase();
+  if (!login) return toast("Укажите логин", "error");
+  if (prev && login !== prev.login) body.login = login;
   try {
     await api(`/api/users/${id}`, { method: "PATCH", body: JSON.stringify(body) });
     closeModal();
@@ -20513,6 +26565,10 @@ async function saveEditUser(id) {
   }
 }
 async function deactivateUser(id){if(!await confirmModal("Деактивировать пользователя и завершить его сессии?","Деактивация",true))return;try{await api(`/api/users/${id}`,{method:"DELETE"});renderRoute();}catch(e){toast(e.message,"error");}}
+async function purgeUser(id){
+  if(!await confirmModal("Удалить пользователя навсегда? Если он уже есть в заявках, сообщениях или подписанных листах, удаление не выполнится — тогда учётку можно только отключить.","Удалить",true))return;
+  try{await api(`/api/users/${id}/permanent`,{method:"DELETE"});toast("Пользователь удалён","success");renderRoute();}catch(e){toast(e.message,"error");}
+}
 async function reactivateUser(id){await api(`/api/users/${id}`,{method:"PATCH",body:JSON.stringify({is_active:true})});renderRoute();}
 
 async function renderAdminDepartments(){if(!requireAdminClient())return;document.getElementById("pageTitle").textContent="Отделы";const [depts,users]=await Promise.all([api("/api/departments"),api("/api/users")]);state.departments=depts;state.users=users;document.getElementById("pageContent").innerHTML=`<div class="card-grid card-grid-2"><div class="card"><h3 class="card-title">Отделы</h3>${depts.map(d=>`<div class="list-row"><span><strong>${esc(d.name)}</strong><br><span class="list-muted">${esc(d.code)} · ${esc(d.head_name||"руководитель не назначен")}</span></span><span class="admin-actions"><button class="btn btn-secondary btn-sm" onclick="openDepartmentModal('${d.id}')">Изменить</button><button class="btn btn-danger btn-sm" onclick="deleteDepartment('${d.id}')">Удалить</button></span></div>`).join("")}</div><div class="card"><h3 class="card-title">Новый отдел</h3>${departmentFormHtml()}<button class="btn btn-primary" onclick="saveDepartment()">Создать</button></div></div>`;}
@@ -20777,6 +26833,32 @@ document.addEventListener("visibilitychange",()=>{if(document.visibilityState===
 function setSidebarOpen(open){document.getElementById("sidebar")?.classList.toggle("is-open",open);document.getElementById("sidebarBackdrop")?.classList.toggle("hidden",!open);document.getElementById("menuBtn")?.setAttribute("aria-expanded",String(open));}
 document.getElementById("menuBtn")?.addEventListener("click",()=>setSidebarOpen(!document.getElementById("sidebar")?.classList.contains("is-open")));
 document.getElementById("sidebarBackdrop")?.addEventListener("click",()=>setSidebarOpen(false));
+syncMobileAppClass();
+let _wasMobileApp = isMobileAppLayout();
+window.addEventListener("resize", () => {
+  syncMobileAppClass();
+  if (!isMobileAppLayout()) setSidebarOpen(false);
+  const nowMobile = isMobileAppLayout();
+  if (nowMobile !== _wasMobileApp) {
+    _wasMobileApp = nowMobile;
+    const hash = (location.hash || "#inbox").split("?")[0];
+    if (hash === "#inbox" || hash === "#approvals") {
+      // Переключить ленту ↔ канбан без ручного обновления
+      renderInbox();
+    }
+  }
+});
+window.addEventListener("orientationchange", () => {
+  setTimeout(() => {
+    syncMobileAppClass();
+    const nowMobile = isMobileAppLayout();
+    if (nowMobile !== _wasMobileApp) {
+      _wasMobileApp = nowMobile;
+      const hash = (location.hash || "#inbox").split("?")[0];
+      if (hash === "#inbox" || hash === "#approvals") renderInbox();
+    }
+  }, 80);
+});
 document.getElementById("mainNav")?.addEventListener("click",e=>{if(e.target.closest("a"))setSidebarOpen(false);});
 document.getElementById("modalOverlay")?.addEventListener("click",e=>{if(e.target.id==="modalOverlay")closeModal();});
 document.addEventListener("keydown",e=>{
@@ -20784,7 +26866,7 @@ document.addEventListener("keydown",e=>{
   focusProjectFeedSearch(e);
 });
 window.addEventListener("beforeunload",()=>{secureObjectUrls.forEach(URL.revokeObjectURL);if(chatSocket)chatSocket.close();});
-async function hydrateSecureImages(root=document){const images=[...(root.matches?.("img[data-secure-src]:not([data-secure-loaded])")?[root]:[]),...root.querySelectorAll("img[data-secure-src]:not([data-secure-loaded])")];for(const img of images){img.dataset.secureLoaded="1";try{const url=await authBlobUrl(img.dataset.secureSrc);secureObjectUrls.add(url);img.src=url;}catch{img.remove();}}}
+async function hydrateSecureImages(root=document){const images=[...(root.matches?.("img[data-secure-src]:not([data-secure-loaded])")?[root]:[]),...root.querySelectorAll("img[data-secure-src]:not([data-secure-loaded])")];for(const img of images){img.dataset.secureLoaded="1";try{const src=img.dataset.secureSrc||"";const url=await authBlobUrl(src,{cache:"no-store"});secureObjectUrls.add(url);img.src=url;}catch{img.removeAttribute("data-secure-loaded");img.alt=img.alt||"нет фото";}}}
 new MutationObserver(records=>records.forEach(r=>r.addedNodes.forEach(n=>{if(n.nodeType===1)hydrateSecureImages(n);}))).observe(document.body,{childList:true,subtree:true});
 hydrateSecureImages();
 initAppTheme();

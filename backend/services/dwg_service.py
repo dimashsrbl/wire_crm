@@ -14,7 +14,15 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend.access import get_head_for_department, is_head_of_department
 from backend.config import ROOT_DIR
-from backend.models.orm import Department, DrawingApproval, DrawingPdf, DrawingRequest, JobPosition, User
+from backend.models.orm import (
+    Department,
+    DocumentEditRequest,
+    DrawingApproval,
+    DrawingPdf,
+    DrawingRequest,
+    JobPosition,
+    User,
+)
 from backend.services import ncr_service as ncr_svc
 from backend.services.entity_history_service import list_form_revisions, log_form_revision
 from backend.services.notification_service import notify
@@ -38,6 +46,15 @@ ROLE_LABELS = {
     "tech": "Технолог",
     "configurator": "Конфигуратор",
 }
+
+DWG_EDIT_AFTER_TECH = "Технолог уже согласовал чертёж. Запросить правку нельзя."
+DWG_EDIT_APPLY_BLOCKED = (
+    "Технолог уже согласовал этот чертёж, правку применить нельзя. Отклоните запрос."
+)
+DWG_ROUTE_HELD = (
+    "По чертежу есть нерассмотренный запрос на редактирование. "
+    "Согласование остановлено, пока администратор его не решит."
+)
 
 STATUS_DECIDE_ROLE = {
     "await_lead": "lead",
@@ -319,6 +336,43 @@ def _load(db: Session, drawing_id: uuid.UUID) -> DrawingRequest:
     return row
 
 
+def tech_already_approved(row: Any) -> bool:
+    """Технолог уже подписал, чертёж у конфигуратора или закрыт."""
+    status = getattr(row, "status", "") or ""
+    if status in {"await_configurator", "closed"}:
+        return True
+    approvals = getattr(row, "approvals", None) or []
+    return any(getattr(item, "role", "") == "tech" and getattr(item, "status", "") == "approved" for item in approvals)
+
+
+def edit_apply_block_reason(row: Any) -> str:
+    if tech_already_approved(row):
+        return DWG_EDIT_APPLY_BLOCKED
+    return ""
+
+
+def _pending_edit_ids(db: Session) -> set[str]:
+    return set(
+        db.scalars(
+            select(DocumentEditRequest.entity_id).where(
+                DocumentEditRequest.entity_type == "dwg",
+                DocumentEditRequest.status == "pending",
+            )
+        ).all()
+    )
+
+
+def _edit_route_held(db: Session, drawing_id: uuid.UUID) -> bool:
+    from backend.services.edit_request_service import pending_for_entity
+
+    return pending_for_entity(db, "dwg", str(drawing_id)) is not None
+
+
+def _assert_route_open(db: Session, row: DrawingRequest) -> None:
+    if _edit_route_held(db, row.id):
+        raise HTTPException(status_code=400, detail=DWG_ROUTE_HELD)
+
+
 def _can_view(db: Session, user: dict[str, Any], row: DrawingRequest) -> bool:
     if user.get("role") in {"admin", "management"}:
         return True
@@ -546,6 +600,7 @@ def list_dwgs_for_inbox(db: Session, user: dict[str, Any]) -> list[dict[str, Any
         .order_by(DrawingRequest.updated_at.desc())
         .limit(400)
     ).unique().all()
+    held_ids = _pending_edit_ids(db)
     items: list[dict[str, Any]] = []
     for row in rows:
         if not _can_view(db, user, row):
@@ -564,7 +619,8 @@ def list_dwgs_for_inbox(db: Session, user: dict[str, Any]) -> list[dict[str, Any
                 "phase_label": STATUS_LABELS.get(row.status, row.status),
                 "current_stage": STATUS_LABELS.get(row.status, row.status),
                 "my_pending": pending,
-                "my_pending_step": step,
+                "my_pending_step": "Правка на рассмотрении" if str(row.id) in held_ids and pending else step,
+                "edit_route_held": str(row.id) in held_ids,
                 "initiator_name": row.initiator_short_name or _short(row.creator),
                 "part_number": row.part_number or "",
                 "drawing_type": row.drawing_type or "",
@@ -651,7 +707,15 @@ def get_dwg(db: Session, user: dict[str, Any], drawing_id: uuid.UUID) -> dict[st
     if _adopt_legacy_pdf(db, row):
         db.commit()
         row = _load(db, drawing_id)
-    return _dwg_dict(db, user, row)
+    payload = _dwg_dict(db, user, row)
+    if _edit_route_held(db, row.id):
+        payload["edit_route_held"] = True
+        payload["can_decide"] = False
+        payload["can_recall"] = False
+        payload["requires_tech_assignee"] = False
+    else:
+        payload["edit_route_held"] = False
+    return payload
 
 
 def create_dwg(db: Session, user: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
@@ -738,6 +802,9 @@ def upload_pdf(db: Session, user: dict[str, Any], drawing_id: uuid.UUID, file: U
     _sync_primary_pdf(row)
     row.updated_at = _now()
     db.commit()
+    from backend.integration.document_ingest import schedule_ingest
+
+    schedule_ingest(item.id, path, item.original_name, row.number)
     return get_dwg(db, user, drawing_id)
 
 
@@ -754,12 +821,16 @@ def delete_pdf(db: Session, user: dict[str, Any], drawing_id: uuid.UUID, pdf_id:
     remaining = [pdf for pdf in _sorted_pdfs(row) if pdf.id != pdf_id]
     if not remaining and row.status != "draft":
         raise HTTPException(status_code=400, detail="Нужен хотя бы один PDF")
+    removed_id = item.id
     remove_file(ROOT_DIR / item.path)
     db.delete(item)
     row.pdfs.remove(item)
     _sync_primary_pdf(row)
     row.updated_at = _now()
     db.commit()
+    from backend.integration.document_ingest import schedule_delete
+
+    schedule_delete(removed_id)
     return get_dwg(db, user, drawing_id)
 
 
@@ -901,6 +972,7 @@ def decide_dwg(
     row = _load(db, drawing_id)
     if not _can_decide(db, user, row):
         raise HTTPException(status_code=403, detail="Нет прав на решение по этому этапу")
+    _assert_route_open(db, row)
     decision = _clean(decision).lower()
     if decision not in {"approved", "revision"}:
         raise HTTPException(status_code=400, detail="decision: approved или revision")
@@ -1086,6 +1158,7 @@ def recall_from_tech(db: Session, user: dict[str, Any], drawing_id: uuid.UUID) -
     row = _load(db, drawing_id)
     if not _can_view(db, user, row):
         raise HTTPException(status_code=403, detail="Нет доступа")
+    _assert_route_open(db, row)
     if row.status != "await_tech":
         raise HTTPException(status_code=400, detail="Отозвать можно только пока чертёж у технолога")
     if any(a.role == "tech" and a.status == "approved" for a in row.approvals):

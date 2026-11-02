@@ -123,6 +123,12 @@ def close_ncr(ncr_id: uuid.UUID, request: Request, body: dict, db: Session = Dep
     return ns.close_ncr(db, user, ncr_id, body or {})
 
 
+@router.patch("/{ncr_id}/external")
+def save_external_ncr(ncr_id: uuid.UUID, request: Request, body: dict, db: Session = Depends(get_db)):
+    user = require_user(request)
+    return ns.save_external_ncr(db, user, ncr_id, body or {})
+
+
 @router.patch("/{ncr_id}/initiator")
 def update_ncr_initiator(ncr_id: uuid.UUID, request: Request, body: dict, db: Session = Depends(get_db)):
     user = require_user(request)

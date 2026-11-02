@@ -23,15 +23,12 @@ from backend.models.orm import (
     User,
 )
 from backend.services.notification_service import notify
-from backend.upload_security import remove_file, save_validated_upload
+from backend.upload_security import DOCUMENT_UPLOAD_SUFFIXES, remove_file, save_validated_upload
 from backend.user_names import format_short_name, user_name_fields
 
 CHECKLIST_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 CHECKLIST_ATTACHMENT_DIR = ROOT_DIR / "data" / "project_checklist"
-CHECKLIST_ATTACHMENT_SUFFIXES = {
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf",
-    ".docx", ".xlsx", ".pptx", ".txt", ".csv", ".zip",
-}
+CHECKLIST_ATTACHMENT_SUFFIXES = set(DOCUMENT_UPLOAD_SUFFIXES) | {".txt", ".csv", ".zip"}
 CHECKLIST_ATTACHMENT_MAX_FILES = 10
 PLAN_COLORS = ["teal", "blue", "amber", "rose", "violet", "green", "slate"]
 

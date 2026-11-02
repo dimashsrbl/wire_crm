@@ -1526,6 +1526,9 @@ def upload_td_scan(db: Session, user: dict[str, Any], dr_id: uuid.UUID, file: Up
         entity_id=str(row.id),
     )
     db.commit()
+    from backend.integration.document_ingest import schedule_ingest
+
+    schedule_ingest(row.id, path, row.td_scan_name or path.name, row.number)
     return get_dr(db, user, dr_id)
 
 

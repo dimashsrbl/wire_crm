@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
@@ -555,9 +556,33 @@ class ChatMessageAttachment(Base):
     uploaded_by: Mapped[User] = relationship()
 
 
+class UserStatus(Base):
+    """Короткий статус сотрудника (как Stories): живёт 24 часа, виден всем."""
+
+    __tablename__ = "user_statuses"
+    __table_args__ = (
+        Index("idx_user_statuses_expires", "expires_at"),
+        Index("idx_user_statuses_user_created", "user_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    text: Mapped[str] = mapped_column(String(280), nullable=False)
+    mood: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    user: Mapped[User] = relationship()
+
+
 class Notification(Base):
     __tablename__ = "notifications"
-    __table_args__ = (Index("idx_notifications_user", "user_id", "is_read"),)
+    __table_args__ = (
+        Index("idx_notifications_user", "user_id", "is_read"),
+        Index("idx_notifications_user_entity", "user_id", "entity_type", "entity_id", "is_read"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
@@ -567,7 +592,12 @@ class Notification(Base):
     entity_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     entity_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     is_read: Mapped[bool] = mapped_column(Boolean, default=False)
+    events: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    event_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class RequestNumberSeq(Base):
@@ -598,6 +628,66 @@ class ConferenceBooking(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
+    user: Mapped[User] = relationship()
+
+
+class Meeting(Base):
+    """Собрание: организатор зовёт участников на время и место."""
+
+    __tablename__ = "meetings"
+    __table_args__ = (
+        Index("idx_meetings_start", "start_at"),
+        Index("idx_meetings_organizer", "organizer_id"),
+        Index("idx_meetings_reminder", "status", "reminder_sent_at", "start_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    title: Mapped[str] = mapped_column(String(256), nullable=False)
+    agenda: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # conference — конференц-зал (бронь в его расписании), other — место из поля place.
+    place_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="conference")
+    place: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    organizer_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    conference_booking_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("conference_bookings.id", ondelete="SET NULL"),
+        nullable=True,
+        unique=True,
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="scheduled")
+    reminder_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    organizer: Mapped[User] = relationship()
+    booking: Mapped[ConferenceBooking | None] = relationship()
+    participants: Mapped[list["MeetingParticipant"]] = relationship(
+        back_populates="meeting",
+        cascade="all, delete-orphan",
+    )
+
+
+class MeetingParticipant(Base):
+    __tablename__ = "meeting_participants"
+    __table_args__ = (
+        UniqueConstraint("meeting_id", "user_id", name="uq_meeting_participant"),
+        Index("idx_meeting_participants_user", "user_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("meetings.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+
+    meeting: Mapped[Meeting] = relationship(back_populates="participants")
     user: Mapped[User] = relationship()
 
 
@@ -1661,11 +1751,15 @@ class NcrReport(Base):
     number_suffix: Mapped[str] = mapped_column(String(32), nullable=False)
     display_number: Mapped[str] = mapped_column(String(64), nullable=False)
     year_yy: Mapped[str] = mapped_column(String(2), nullable=False)
+    # internal | external — оба идут по маршруту ОТК→технологи→ОТК; kind — метка источника
+    ncr_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="internal")
     project_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
     product_name: Mapped[str] = mapped_column(String(512), nullable=False, default="")
     part_number: Mapped[str] = mapped_column(String(256), nullable=False, default="")
     serial_number: Mapped[str] = mapped_column(String(256), nullable=False, default="")
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Наименование поставщика (в основном для внешних NCR; в регистр синхронизируется)
+    supplier_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
     illustration_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     illustration_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
 
@@ -2380,6 +2474,50 @@ class WhLine(Base):
     wh: Mapped[WhRequest] = relationship(back_populates="lines")
 
 
+class WhIssueLog(Base):
+    """Журнал выдачи со склада: товар, количество, кто забрал (FaceID) и когда."""
+
+    __tablename__ = "wh_issue_log"
+    __table_args__ = (
+        Index("idx_wh_issue_log_created", "created_at"),
+        Index("idx_wh_issue_log_recipient", "recipient_id"),
+        Index("idx_wh_issue_log_item", "item_name"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    item_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    qty: Mapped[str] = mapped_column(String(64), nullable=False)
+    unit: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    issuer_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    recipient_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    recipient_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    face_score: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    face_check_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    expect_return: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    returned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    returned_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    delete_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    stock_pile_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("stock_piles.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    issuer: Mapped[User] = relationship(foreign_keys=[issuer_id])
+    stock_pile: Mapped["StockPile | None"] = relationship(foreign_keys=[stock_pile_id])
+    recipient: Mapped[User | None] = relationship(foreign_keys=[recipient_id])
+    returned_by: Mapped[User | None] = relationship(foreign_keys=[returned_by_id])
+    deleted_by: Mapped[User | None] = relationship(foreign_keys=[deleted_by_id])
+
+
 class TsRequest(Base):
     """Заявка в техподдержку."""
 
@@ -2434,6 +2572,160 @@ class TsPhoto(Base):
     request: Mapped[TsRequest] = relationship(back_populates="photos")
 
 
+class EcpRequest(Base):
+    """Предложение технологического изменения (ECP / ПТИ)."""
+
+    __tablename__ = "ecp_requests"
+    __table_args__ = (
+        UniqueConstraint("number", name="uq_ecp_number"),
+        Index("idx_ecp_status", "status", "updated_at"),
+        Index("idx_ecp_creator", "creator_id"),
+        Index("idx_ecp_ncr", "ncr_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    number: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    creator_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    ncr_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ncr_reports.id", ondelete="SET NULL"), nullable=True, unique=True
+    )
+    project_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    product: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    component: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    drawing: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    assembly: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    classification: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    proposal: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    quality_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    warehouse_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    procurement_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    pm_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    tech_dir_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    quality_quarantine: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    quality_receiving: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    quality_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    quality_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    warehouse_in_stock: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    warehouse_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    warehouse_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    procurement_on_order: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    procurement_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    procurement_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    pm_development: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    pm_production: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    pm_ordering: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    pm_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    pm_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    td_approved: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    td_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    td_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    creator: Mapped[User] = relationship(foreign_keys=[creator_id])
+    ncr: Mapped[NcrReport | None] = relationship(foreign_keys=[ncr_id])
+    quality_user: Mapped[User | None] = relationship(foreign_keys=[quality_id])
+    warehouse_user: Mapped[User | None] = relationship(foreign_keys=[warehouse_id])
+    procurement_user: Mapped[User | None] = relationship(foreign_keys=[procurement_id])
+    pm_user: Mapped[User | None] = relationship(foreign_keys=[pm_id])
+    tech_dir_user: Mapped[User | None] = relationship(foreign_keys=[tech_dir_id])
+
+
+class DevconRequest(Base):
+    """Бланк допуска / отклонения (Concession / Deviation, DEV-CON)."""
+
+    __tablename__ = "devcon_requests"
+    __table_args__ = (
+        UniqueConstraint("number", name="uq_devcon_number"),
+        Index("idx_devcon_status", "status", "updated_at"),
+        Index("idx_devcon_creator", "creator_id"),
+        Index("idx_devcon_ncr", "ncr_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    number: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    creator_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    ncr_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ncr_reports.id", ondelete="SET NULL"), nullable=True, unique=True
+    )
+    project_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    form_rev: Mapped[str] = mapped_column(String(32), nullable=False, default="A")
+    priority: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    ncr_number: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    drawing_no: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    drawing_no_2: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    contract_no: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    revision: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    part_description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    supplier: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    order_no: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    quantity: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    part_no: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    batch_no: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    classification: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    flags: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    reference_docs: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    reference_docs_2: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    preventive_action: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    rework_planned_date: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    rework_serial: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    procedure_doc_no: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    retrofit_ref: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    design_comments: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tech_dir_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    tech_dir_decision: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    tech_dir_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tech_dir_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    pm_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    pm_decision: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    pm_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    pm_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    workshop_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    workshop_decision: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    workshop_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    workshop_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    industrial_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    industrial_decision: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    industrial_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    industrial_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    design_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    design_decision: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    design_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    design_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    procurement_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    procurement_decision: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    procurement_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    procurement_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    qc_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    qc_decision: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    qc_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    qc_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    creator: Mapped[User] = relationship(foreign_keys=[creator_id])
+    ncr: Mapped[NcrReport | None] = relationship(foreign_keys=[ncr_id])
+    tech_dir_user: Mapped[User | None] = relationship(foreign_keys=[tech_dir_id])
+    pm_user: Mapped[User | None] = relationship(foreign_keys=[pm_id])
+    workshop_user: Mapped[User | None] = relationship(foreign_keys=[workshop_id])
+    industrial_user: Mapped[User | None] = relationship(foreign_keys=[industrial_id])
+    design_user: Mapped[User | None] = relationship(foreign_keys=[design_id])
+    procurement_user: Mapped[User | None] = relationship(foreign_keys=[procurement_id])
+    qc_user: Mapped[User | None] = relationship(foreign_keys=[qc_id])
+
+
 class AckSheet(Base):
     """Лист ознакомления с приказом."""
 
@@ -2453,6 +2745,8 @@ class AckSheet(Base):
     order_file_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
     creator_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    edit_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -2511,6 +2805,55 @@ class AckFile(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     sheet: Mapped[AckSheet] = relationship(back_populates="files")
+
+
+class OtkDatasheetProject(Base):
+    """Проект в библиотеке даташитов ОТК."""
+
+    __tablename__ = "otk_datasheet_projects"
+    __table_args__ = (Index("idx_otk_ds_projects_name", "name"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    created_by_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    created_by: Mapped[User] = relationship(foreign_keys=[created_by_id])
+    files: Mapped[list["OtkDatasheetFile"]] = relationship(
+        back_populates="project", cascade="all, delete-orphan", order_by="OtkDatasheetFile.sort_order"
+    )
+
+
+class OtkDatasheetFile(Base):
+    """Файл даташита в проекте ОТК (копия из ознакомления или ручная загрузка)."""
+
+    __tablename__ = "otk_datasheet_files"
+    __table_args__ = (
+        Index("idx_otk_ds_files_project", "project_id", "sort_order"),
+        Index("idx_otk_ds_files_ack", "source_ack_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("otk_datasheet_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    path: Mapped[str] = mapped_column(String(512), nullable=False)
+    original_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    uploaded_by_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    source_ack_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ack_sheets.id", ondelete="SET NULL"), nullable=True
+    )
+    source_ack_file_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ack_files.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    project: Mapped[OtkDatasheetProject] = relationship(back_populates="files")
+    uploaded_by: Mapped[User] = relationship(foreign_keys=[uploaded_by_id])
 
 
 class BomLot(Base):
@@ -2721,6 +3064,329 @@ class BomCellStatus(Base):
     fill: Mapped[str] = mapped_column(String(16), nullable=False, default="")
 
 
+class TransferAct(Base):
+    """Акт приёма-передачи ТМЦ: техник → нач. цеха + ОТК (параллельно) → склад."""
+
+    __tablename__ = "transfer_acts"
+    __table_args__ = (
+        UniqueConstraint("number", name="uq_transfer_act_number"),
+        Index("idx_transfer_acts_status", "status", "updated_at"),
+        Index("idx_transfer_acts_creator", "creator_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    number: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    form_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    creator_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    workshop_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    revision_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    xlsx_path: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    docx_path: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    creator: Mapped[User] = relationship(foreign_keys=[creator_id])
+    workshop_user: Mapped[User | None] = relationship(foreign_keys=[workshop_user_id])
+    lines: Mapped[list["TransferActLine"]] = relationship(
+        back_populates="act", cascade="all, delete-orphan", order_by="TransferActLine.sort_order"
+    )
+    approvals: Mapped[list["TransferActApproval"]] = relationship(
+        back_populates="act", cascade="all, delete-orphan"
+    )
+
+
+class TransferActLine(Base):
+    __tablename__ = "transfer_act_lines"
+    __table_args__ = (Index("idx_transfer_act_lines_act", "act_id", "sort_order"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    act_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("transfer_acts.id", ondelete="CASCADE"), nullable=False
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    description: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
+    part_number: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    comments: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    project: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    serial_number: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    good_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("catalog_goods.id", ondelete="SET NULL"), nullable=True
+    )
+
+    act: Mapped[TransferAct] = relationship(back_populates="lines")
+
+
+class TransferActApproval(Base):
+    __tablename__ = "transfer_act_approvals"
+    __table_args__ = (
+        UniqueConstraint("act_id", "role", name="uq_transfer_act_approval_role"),
+        Index("idx_transfer_act_approvals_user", "user_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    act_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("transfer_acts.id", ondelete="CASCADE"), nullable=False
+    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    act: Mapped[TransferAct] = relationship(back_populates="approvals")
+    user: Mapped[User | None] = relationship(foreign_keys=[user_id])
+
+
+class IncomingCheck(Base):
+    """Входной контроль ОТК: список передачи материалов на склад."""
+
+    __tablename__ = "incoming_checks"
+    __table_args__ = (
+        UniqueConstraint("number", name="uq_incoming_check_number"),
+        Index("idx_incoming_checks_status", "status", "updated_at"),
+        Index("idx_incoming_checks_creator", "creator_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    number: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    creator_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    project_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    project_number: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    supplier: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    supplier_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("catalog_suppliers.id", ondelete="SET NULL"), nullable=True
+    )
+    invoice_no: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    inspection_date: Mapped[date] = mapped_column(Date, nullable=False)
+    remarks: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    warehouse_signer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    warehouse_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    creator: Mapped[User] = relationship(foreign_keys=[creator_id])
+    warehouse_signer: Mapped[User | None] = relationship(foreign_keys=[warehouse_signer_id])
+    lines: Mapped[list["IncomingCheckLine"]] = relationship(
+        back_populates="check", cascade="all, delete-orphan", order_by="IncomingCheckLine.sort_order"
+    )
+
+
+class IncomingCheckLine(Base):
+    __tablename__ = "incoming_check_lines"
+    __table_args__ = (Index("idx_incoming_check_lines_check", "check_id", "sort_order"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    check_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("incoming_checks.id", ondelete="CASCADE"), nullable=False
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    description: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
+    part_number: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    unit: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    invoice_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    actual_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    transfer_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    hold_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    good_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("catalog_goods.id", ondelete="SET NULL"), nullable=True
+    )
+
+    check: Mapped[IncomingCheck] = relationship(back_populates="lines")
+
+
+class ProductPassport(Base):
+    """Паспорт изделия / Production Inspection & Release Record (ОТК)."""
+
+    __tablename__ = "product_passports"
+    __table_args__ = (
+        UniqueConstraint("number", name="uq_product_passport_number"),
+        Index("idx_product_passports_status", "status", "updated_at"),
+        Index("idx_product_passports_creator", "creator_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    number: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    creator_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    product_name: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    part_number: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    serial_number: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    work_order: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    drawing_no: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    drawing_rev: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    inspection_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    mk_status: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    mk_protocol: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    visual_status: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    visual_protocol: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    inprocess_status: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    inprocess_protocol: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    final_status: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    final_protocol: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    signer_position: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    creator: Mapped[User] = relationship(foreign_keys=[creator_id])
+
+
+class IncomingCheckRegisterEntry(Base):
+    """Строка регистра входного контроля: старый журнал Excel и/или позиции из IC."""
+
+    __tablename__ = "incoming_check_register_entries"
+    __table_args__ = (
+        UniqueConstraint("incoming_check_line_id", name="uq_ic_register_line"),
+        Index("idx_ic_register_seq", "seq_no"),
+        Index("idx_ic_register_date", "entry_date"),
+        Index("idx_ic_register_status", "register_status"),
+        Index("idx_ic_register_import_row", "from_import", "source_row"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    seq_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    entry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    supplier_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    invoice_no: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    part_name: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    part_number: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    drawing_spec: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    reject_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    ncr_refs: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    invoice_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    actual_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    transfer_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    hold_qty: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    has_certificate: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    project: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    inspector_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    register_status: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    transfer_sheet_no: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    from_import: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    source_row: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    incoming_check_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("incoming_checks.id", ondelete="SET NULL"), nullable=True
+    )
+    incoming_check_line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("incoming_check_lines.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    incoming_check: Mapped[IncomingCheck | None] = relationship(foreign_keys=[incoming_check_id])
+    incoming_check_line: Mapped[IncomingCheckLine | None] = relationship(
+        foreign_keys=[incoming_check_line_id]
+    )
+
+
+NIL_SUPPLIER_ID = uuid.UUID("00000000-0000-0000-0000-000000000000")
+
+
+class CatalogSupplier(Base):
+    """Общий справочник поставщиков: ОТК, закуп, техник."""
+
+    __tablename__ = "catalog_suppliers"
+    __table_args__ = (UniqueConstraint("name_key", name="uq_catalog_supplier_name_key"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CatalogGood(Base):
+    """Общий справочник товаров. Остаток живёт отдельно, по поставщику."""
+
+    __tablename__ = "catalog_goods"
+    __table_args__ = (Index("idx_catalog_goods_name", "name_key"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(1024), nullable=False)
+    part_number: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    unit: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    part_key: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    name_key: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
+    unit_key: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class StockPile(Base):
+    """Одна куча: товар + поставщик. Пустой поставщик — приход из цеха по акту."""
+
+    __tablename__ = "stock_piles"
+    __table_args__ = (
+        UniqueConstraint("good_id", "supplier_key", name="uq_stock_pile_good_supplier"),
+        Index("idx_stock_piles_good", "good_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    good_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("catalog_goods.id"), nullable=False
+    )
+    supplier_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("catalog_suppliers.id", ondelete="SET NULL"), nullable=True
+    )
+    supplier_key: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    free_qty: Mapped[Decimal] = mapped_column(Numeric(18, 3), nullable=False, default=Decimal("0"))
+    hold_qty: Mapped[Decimal] = mapped_column(Numeric(18, 3), nullable=False, default=Decimal("0"))
+    issued_qty: Mapped[Decimal] = mapped_column(Numeric(18, 3), nullable=False, default=Decimal("0"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    good: Mapped[CatalogGood] = relationship(foreign_keys=[good_id])
+    supplier: Mapped[CatalogSupplier | None] = relationship(foreign_keys=[supplier_id])
+
+
+class StockMove(Base):
+    __tablename__ = "stock_moves"
+    __table_args__ = (
+        Index("idx_stock_moves_pile", "pile_id", "created_at"),
+        Index("idx_stock_moves_source", "source_type", "source_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    pile_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("stock_piles.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    qty: Mapped[Decimal] = mapped_column(Numeric(18, 3), nullable=False, default=Decimal("0"))
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    source_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    source_number: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    project: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    note: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class TechProject(Base):
     """Наименования проектов технологов (отдельный список, не Cost Code из PR)."""
 
@@ -2741,4 +3407,69 @@ class TechProject(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class ShopGood(Base):
+    """Вещи цеха: свой список, не общий каталог ОТК и закупа."""
+
+    __tablename__ = "shop_goods"
+    __table_args__ = (UniqueConstraint("name_key", name="uq_shop_goods_name"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(512), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    unit: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ShopProject(Base):
+    """Проекты цеха для выдачи в работу."""
+
+    __tablename__ = "shop_projects"
+    __table_args__ = (UniqueConstraint("name_key", name="uq_shop_projects_name"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ShopIssue(Base):
+    """Выдача цеха: кому, что, сколько и на какой проект."""
+
+    __tablename__ = "shop_issues"
+    __table_args__ = (
+        Index("idx_shop_issues_created", "created_at"),
+        Index("idx_shop_issues_project", "project_name"),
+        Index("idx_shop_issues_worker", "worker_name"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    good_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("shop_goods.id", ondelete="SET NULL"), nullable=True
+    )
+    item_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    qty: Mapped[Decimal] = mapped_column(Numeric(18, 3), nullable=False)
+    unit: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("shop_projects.id", ondelete="SET NULL"), nullable=True
+    )
+    project_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    worker_face_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    worker_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    issuer_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    issuer: Mapped[User] = relationship(foreign_keys=[issuer_id])
+    deleted_by: Mapped[User | None] = relationship(foreign_keys=[deleted_by_id])
 

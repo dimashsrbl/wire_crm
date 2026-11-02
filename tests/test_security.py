@@ -20,7 +20,7 @@ from backend.db import get_db
 from backend.login_security import LoginRateLimiter
 from backend.services import profile_service as profile_service_module
 from backend.users import hash_password
-from backend.schemas.api import LoginRequest, UserCreate
+from backend.schemas.api import LoginRequest, UserCreate, UserUpdate
 from backend.users import PBKDF2_ITERATIONS, hash_password, verify_password
 
 
@@ -177,6 +177,46 @@ def test_delete_user_soft_deactivates_and_revokes_sessions(monkeypatch: pytest.M
     assert user.is_active is False
     assert revoked == [user.id]
     assert db.committed
+
+
+def test_user_update_login_is_normalized_and_validated() -> None:
+    assert UserUpdate(login="  Taubatyrova.B ").login == "taubatyrova.b"
+    assert UserUpdate().login is None
+    for bad in ("", "иванов.и", "a b", ".lead", "x" * 65):
+        with pytest.raises(ValidationError):
+            UserUpdate(login=bad)
+
+
+def test_purge_user_rejects_self_and_last_admin(monkeypatch: pytest.MonkeyPatch) -> None:
+    actor_id = uuid4()
+    user = SimpleNamespace(id=actor_id, role="admin", login="admin")
+
+    class FakeSession:
+        def get(self, _model, _user_id):
+            return user
+
+        def scalar(self, _statement):
+            return 1
+
+    monkeypatch.setattr(
+        users_router,
+        "require_admin",
+        lambda _request: {"id": str(actor_id), "login": "admin", "role": "admin"},
+    )
+    request = Request({"type": "http", "method": "DELETE", "path": "/", "headers": []})
+    with pytest.raises(HTTPException) as own:
+        users_router.purge_user(actor_id, request, FakeSession())
+    assert own.value.status_code == 400
+
+    other = SimpleNamespace(id=uuid4(), role="admin", login="other")
+
+    class OtherSession(FakeSession):
+        def get(self, _model, _user_id):
+            return other
+
+    with pytest.raises(HTTPException) as last:
+        users_router.purge_user(other.id, request, OtherSession())
+    assert last.value.status_code == 400
 
 
 def test_change_own_password_validates_current_and_new() -> None:

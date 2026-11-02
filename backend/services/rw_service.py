@@ -923,12 +923,17 @@ def add_line(
         raise HTTPException(status_code=403, detail="Строки можно добавлять только в черновике")
     body = body or {}
     max_sort = max((ln.sort_order for ln in row.lines), default=0)
+    # Новая строка всегда пустая по полям черновика — не копируем предыдущую.
     line = ReworkLine(rework_id=row.id, sort_order=max_sort + 1)
-    _apply_line_fields(line, body, draft_fields=True)
+    if body:
+        _apply_line_fields(line, body, draft_fields=True)
     db.add(line)
     row.updated_at = _now()
     db.commit()
-    return get_rw(db, user, rw_id)
+    db.refresh(line)
+    doc = get_rw(db, user, rw_id)
+    doc["new_line_id"] = str(line.id)
+    return doc
 
 
 def update_line(
@@ -1035,8 +1040,12 @@ def _clear_approvals(db: Session, row: ReworkRequest) -> None:
     db.flush()
 
 
-def _rw_resume_status(row: ReworkRequest) -> str | None:
-    """После доработки технологом — продолжить с текущего этапа, не с начала."""
+def _rw_resume_status(row: ReworkRequest, *, prepare: bool = False) -> str | None:
+    """После доработки технологом — продолжить с текущего этапа, не с начала.
+
+    prepare=False: только посмотреть этап (для API/UI) — без мутаций.
+    prepare=True: при submit сбросить revision→pending на текущем шаге.
+    """
     if row.status != "draft" or not row.approvals:
         return None
     by_role = _approval_by_role(row)
@@ -1047,9 +1056,10 @@ def _rw_resume_status(row: ReworkRequest) -> str | None:
         if approval.status == "pending":
             return status
         if approval.status == "revision":
-            approval.status = "pending"
-            approval.comment = None
-            approval.decided_at = None
+            if prepare:
+                approval.status = "pending"
+                approval.comment = None
+                approval.decided_at = None
             return status
         if approval.status != "approved":
             return None
@@ -1110,10 +1120,16 @@ def submit_rw(db: Session, user: dict[str, Any], rw_id: uuid.UUID) -> dict[str, 
         raise HTTPException(status_code=400, detail="Укажите, что необходимо изменить")
     if not row.lines:
         raise HTTPException(status_code=400, detail="Добавьте хотя бы одну строку мероприятий")
+    empty_lines = [ln for ln in row.lines if not (ln.action or "").strip()]
+    if empty_lines:
+        raise HTTPException(
+            status_code=400,
+            detail="Заполните действие во всех строках мероприятий (или удалите пустые)",
+        )
     if row.has_appendix_a and not row.attachments:
         raise HTTPException(status_code=400, detail="Добавьте изображения приложения A")
 
-    resume = _rw_resume_status(row)
+    resume = _rw_resume_status(row, prepare=True)
     if resume:
         row.status = resume
         row.revision_comment = None
@@ -1181,18 +1197,33 @@ def decide_rw(
     mine.decided_at = _now()
     row.updated_at = _now()
 
+    # Админ/руководство могут нажать «На доработку» за шаг PM/ОТК — в истории
+    # нельзя писать «Проектный менеджер: Хамзин», если это гендир.
+    acting_as_assignee = mine.user_id == uid
+    if acting_as_assignee:
+        rev_role, rev_label = mine.role, ROLE_LABELS.get(mine.role, mine.role)
+    elif user.get("role") == "admin":
+        rev_role, rev_label = "admin", "Администратор"
+    elif user.get("role") == "management":
+        rev_role, rev_label = "management", "Руководство"
+    else:
+        rev_role, rev_label = mine.role, ROLE_LABELS.get(mine.role, mine.role)
+
     if decision == "revision":
         row.status = "draft"
-        row.revision_comment = mine.comment or f"На доработку: {ROLE_LABELS.get(mine.role, mine.role)}"
-        log_form_revision(
-            db,
-            actor=user,
-            entity_type="rw",
-            entity_id=str(row.id),
-            role=mine.role,
-            role_label=ROLE_LABELS.get(mine.role, mine.role),
-            comment=mine.comment or "",
-        )
+        row.revision_comment = mine.comment or f"На доработку: {rev_label}"
+        # В «Возвраты на доработку» пишем только реального согласующего шага.
+        # Админ/гендир «за PM» не должны светиться как возврат PM/руководства.
+        if acting_as_assignee:
+            log_form_revision(
+                db,
+                actor=user,
+                entity_type="rw",
+                entity_id=str(row.id),
+                role=rev_role,
+                role_label=rev_label,
+                comment=mine.comment or "",
+            )
         notify(
             db,
             user_id=row.creator_id,
@@ -1324,6 +1355,9 @@ def upload_td_scan(db: Session, user: dict[str, Any], rw_id: uuid.UUID, file: Up
         entity_id=str(row.id),
     )
     db.commit()
+    from backend.integration.document_ingest import schedule_ingest
+
+    schedule_ingest(row.id, path, row.td_scan_name or path.name, row.number)
     return get_rw(db, user, rw_id)
 
 

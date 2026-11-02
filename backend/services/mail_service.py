@@ -59,6 +59,12 @@ def build_notification_link(entity_type: str | None, entity_id: str | None) -> s
         return f"{base}/#ncr/{eid}"
     if et == "project":
         return f"{base}/#project/{eid}"
+    if et == "ecp":
+        return f"{base}/#ecp/{eid}"
+    if et == "devcon":
+        return f"{base}/#devcon/{eid}"
+    if et == "meeting":
+        return f"{base}/#meeting/{eid}"
     if et == "notification":
         return f"{base}/#notifications"
     return f"{base}/#notifications"

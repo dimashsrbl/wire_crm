@@ -13,6 +13,7 @@ from backend.config import get_settings
 from backend.health import write_scheduler_status
 from backend.logging_config import configure_logging
 from backend.models.orm import Request, SlaRule, User
+from backend.meeting_reminder_worker import run_meeting_reminder_job
 from backend.planner_reminder_worker import run_planner_reminder_job
 from backend.pr_reminder_worker import run_pr_reminder_job
 from backend.services.notification_service import notify
@@ -238,6 +239,15 @@ def main() -> None:
         "interval",
         minutes=1,
         id="planner_reminders",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        run_meeting_reminder_job,
+        "interval",
+        minutes=1,
+        id="meeting_reminders",
         replace_existing=True,
         max_instances=1,
         coalesce=True,

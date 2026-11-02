@@ -37,6 +37,10 @@ from backend.models.orm import (
     TsRequest,
     AckSheet,
     AckSigner,
+    EcpRequest,
+    DevconRequest,
+    TransferAct,
+    TransferActApproval,
     User,
 )
 from backend.access import can_view_project
@@ -44,14 +48,11 @@ from backend.services import ncr_service as ncrs
 from backend.services import pr_service as prs
 from backend.services.notification_service import notify
 from backend.services.profile_service import avatar_url_for
-from backend.upload_security import remove_file, save_validated_upload
+from backend.upload_security import DOCUMENT_UPLOAD_SUFFIXES, remove_file, save_validated_upload
 
 CHAT_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 CHAT_ATTACHMENT_MAX_FILES = 10
-CHAT_ATTACHMENT_SUFFIXES = {
-    ".png", ".jpg", ".jpeg", ".webp", ".gif",
-    ".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".csv", ".zip",
-}
+CHAT_ATTACHMENT_SUFFIXES = set(DOCUMENT_UPLOAD_SUFFIXES) | {".txt", ".csv", ".zip"}
 
 
 def _now() -> datetime:
@@ -205,11 +206,14 @@ def _pr_member_ids(db: Session, row: PurchaseRequisition) -> list[uuid.UUID]:
     return list(ids)
 
 
-def _ncr_member_ids(row: NcrReport) -> list[uuid.UUID]:
+def _ncr_member_ids(db: Session, row: NcrReport) -> list[uuid.UUID]:
+    from backend.services.ncr_service import _active_tech_ids
+
     ids = {row.creator_id, row.closer_id}
     if row.tech_assignee_id:
         ids.add(row.tech_assignee_id)
-    return list(ids)
+    ids.update(_active_tech_ids(db))
+    return [uid for uid in ids if uid]
 
 
 def _dwg_member_ids(db: Session, row: DrawingRequest) -> list[uuid.UUID]:
@@ -302,6 +306,58 @@ def _ack_member_ids(db: Session, row: AckSheet) -> list[uuid.UUID]:
     return list(ids)
 
 
+def _ecp_channel_name(row: EcpRequest) -> str:
+    return row.number or "ECP"
+
+
+def _devcon_channel_name(row: DevconRequest) -> str:
+    title = (row.project_name or row.part_description or "").strip()
+    return f"{row.number}" + (f" · {title}" if title else "")
+
+
+def _ta_channel_name(row: TransferAct) -> str:
+    return row.number or "Акт"
+
+
+def _ta_member_ids(row: TransferAct) -> list[uuid.UUID]:
+    ids = [row.creator_id]
+    if row.workshop_user_id:
+        ids.append(row.workshop_user_id)
+    for a in row.approvals or []:
+        if a.user_id:
+            ids.append(a.user_id)
+    seen: set[uuid.UUID] = set()
+    out: list[uuid.UUID] = []
+    for uid in ids:
+        if uid and uid not in seen:
+            seen.add(uid)
+            out.append(uid)
+    return out
+
+
+def _devcon_member_ids(row: DevconRequest) -> list[uuid.UUID]:
+    ids = [row.creator_id]
+    for step in ("tech_dir", "pm", "workshop", "industrial", "design", "procurement", "qc"):
+        uid = getattr(row, f"{step}_id", None)
+        if uid:
+            ids.append(uid)
+    seen: set[uuid.UUID] = set()
+    out: list[uuid.UUID] = []
+    for uid in ids:
+        if uid and uid not in seen:
+            seen.add(uid)
+            out.append(uid)
+    return out
+
+
+def _ecp_member_ids(row: EcpRequest) -> list[uuid.UUID]:
+    ids = {row.creator_id}
+    for uid in (row.quality_id, row.warehouse_id, row.procurement_id, row.pm_id, row.tech_dir_id):
+        if uid:
+            ids.add(uid)
+    return list(ids)
+
+
 def _redline_channel_name(row: RedLineRequest) -> str:
     return row.number or f"RL {row.id}"
 
@@ -349,7 +405,7 @@ def ensure_entity_channel(db: Session, entity_type: str, entity_id: uuid.UUID) -
         if not row:
             raise ValueError("NCR not found")
         name = _ncr_channel_name(row)
-        member_ids = _ncr_member_ids(row)
+        member_ids = _ncr_member_ids(db, row)
         archived = row.status == "closed"
     elif entity_type == "dwg":
         row = db.get(DrawingRequest, entity_id)
@@ -406,6 +462,31 @@ def ensure_entity_channel(db: Session, entity_type: str, entity_id: uuid.UUID) -
             raise ValueError("Red Line not found")
         name = _redline_channel_name(row)
         member_ids = _redline_member_ids(db, row)
+        archived = row.status == "closed"
+    elif entity_type == "ecp":
+        row = db.get(EcpRequest, entity_id)
+        if not row:
+            raise ValueError("ECP not found")
+        name = _ecp_channel_name(row)
+        member_ids = _ecp_member_ids(row)
+        archived = row.status in {"approved", "rejected"}
+    elif entity_type == "devcon":
+        row = db.get(DevconRequest, entity_id)
+        if not row:
+            raise ValueError("DEV-CON not found")
+        name = _devcon_channel_name(row)
+        member_ids = _devcon_member_ids(row)
+        archived = row.status in {"approved", "rejected"}
+    elif entity_type == "ta":
+        row = db.scalars(
+            select(TransferAct)
+            .where(TransferAct.id == entity_id)
+            .options(selectinload(TransferAct.approvals))
+        ).first()
+        if not row:
+            raise ValueError("Transfer act not found")
+        name = _ta_channel_name(row)
+        member_ids = _ta_member_ids(row)
         archived = row.status == "closed"
     else:
         raise ValueError("Unsupported entity type")
@@ -492,6 +573,33 @@ def user_can_access_entity_chat(db: Session, entity_type: str, entity_id: uuid.U
 
         row = db.get(RedLineRequest, entity_id)
         return bool(row and rls._can_view(db, user, row))
+    if entity_type == "ecp":
+        from backend.services import ecp_service as ecps
+
+        row = db.get(EcpRequest, entity_id)
+        if not row:
+            return False
+        try:
+            ecps._require_view(db, user, row)
+        except HTTPException:
+            return False
+        return True
+    if entity_type == "devcon":
+        from backend.services import devcon_service as devcons
+
+        row = db.get(DevconRequest, entity_id)
+        if not row:
+            return False
+        try:
+            devcons._require_view(db, user, row)
+        except HTTPException:
+            return False
+        return True
+    if entity_type == "ta":
+        from backend.services import transfer_act_service as tas
+
+        row = db.get(TransferAct, entity_id)
+        return bool(row and tas._can_view(db, user, row))
     return False
 
 

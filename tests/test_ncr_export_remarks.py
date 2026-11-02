@@ -73,7 +73,7 @@ def _fake_ncr_row(**overrides):
 
 
 def test_export_docx_remarks_in_value_cells() -> None:
-    row = _fake_ncr_row()
+    row = _fake_ncr_row(similar_qty="180", car_number="ЗВИ-12")
     db = MagicMock()
     user = {"id": str(row.creator_id), "role": "employee"}
 
@@ -82,7 +82,16 @@ def test_export_docx_remarks_in_value_cells() -> None:
             content = export_docx(db, user, row.id)
 
     doc = Document(BytesIO(content))
-    ident_row = doc.tables[2].rows[6]
+    ident = doc.tables[2]
+    qty_row = ident.rows[1]
+    assert "Количество / Quantity" in qty_row.cells[4].text
+    assert qty_row.cells[6].text.strip() == "180"
+    assert "180" not in qty_row.cells[4].text
+    car_row = ident.rows[5]
+    assert "№ ЗВИ / CAR №" in car_row.cells[3].text
+    assert car_row.cells[5].text.strip() == "ЗВИ-12"
+
+    ident_row = ident.rows[6]
     assert "IDENT REMARK TEXT" in ident_row.cells[1].text
     assert "IDENT REMARK TEXT" not in ident_row.cells[0].text.replace("Remarks", "")
 

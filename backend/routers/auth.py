@@ -108,6 +108,22 @@ def _enrich_user_flags(db: Session, data: dict) -> dict:
         data["can_redline"] = bool(data.get("id"))
         data["can_create_redline"] = False
     try:
+        from backend.services import ecp_service as ecp_svc
+
+        data["can_ecp"] = ecp_svc.can_access_ecp(db, data)
+        data["can_create_ecp"] = ecp_svc.can_create_ecp(db, data)
+    except Exception:
+        data["can_ecp"] = False
+        data["can_create_ecp"] = False
+    try:
+        from backend.services import devcon_service as devcon_svc
+
+        data["can_devcon"] = devcon_svc.can_access_devcon(db, data)
+        data["can_create_devcon"] = devcon_svc.can_create_devcon(db, data)
+    except Exception:
+        data["can_devcon"] = False
+        data["can_create_devcon"] = False
+    try:
         from backend.services import rw_service as rw_svc
 
         data["can_rw"] = rw_svc.can_access_rw(db, data)
@@ -121,6 +137,57 @@ def _enrich_user_flags(db: Session, data: dict) -> dict:
         data["can_wh"] = wh_svc.can_access_wh_nav(db, data)
     except Exception:
         data["can_wh"] = False
+    try:
+        from backend.services import transfer_act_service as ta_svc
+
+        data["can_ta"] = ta_svc.can_access_ta_nav(db, data)
+        data["can_create_ta"] = ta_svc.can_create_ta(db, data)
+    except Exception:
+        data["can_ta"] = False
+        data["can_create_ta"] = False
+    try:
+        from backend.services import incoming_check_service as ic_svc
+
+        data["can_ic"] = ic_svc.can_access(db, data)
+        data["can_create_ic"] = ic_svc.can_create(db, data)
+        from backend.services import incoming_check_register_service as ic_reg
+
+        data["can_ic_register"] = ic_reg.can_access_ic_register(db, data)
+        data["can_edit_ic_register"] = ic_reg.can_edit_ic_register(db, data)
+    except Exception:
+        data["can_ic"] = False
+        data["can_create_ic"] = False
+        data["can_ic_register"] = False
+        data["can_edit_ic_register"] = False
+    try:
+        from backend.services import product_passport_service as pp_svc
+
+        data["can_pp"] = pp_svc.can_access(db, data)
+        data["can_create_pp"] = pp_svc.can_create(db, data)
+        data["can_pp_register"] = pp_svc.can_access_pp_register(db, data)
+    except Exception:
+        data["can_pp"] = False
+        data["can_create_pp"] = False
+        data["can_pp_register"] = False
+    try:
+        from backend.services import catalog_service as catalog_svc
+        from backend.services import stock_service as stock_svc
+
+        data["can_catalog"] = catalog_svc.can_view_catalog(db, data)
+        data["can_manage_catalog"] = catalog_svc.can_manage_catalog(db, data)
+        data["can_stock"] = stock_svc.can_view_stock(db, data)
+    except Exception:
+        data["can_catalog"] = data.get("role") in {"admin", "management"}
+        data["can_manage_catalog"] = data.get("role") == "admin"
+        data["can_stock"] = data.get("role") in {"admin", "management"}
+    try:
+        from backend.services import shop_issue_service as shop_svc
+
+        data["can_shop"] = shop_svc.can_view(db, data)
+        data["can_shop_issue"] = shop_svc.can_issue(db, data)
+    except Exception:
+        data["can_shop"] = data.get("role") in {"admin", "management"}
+        data["can_shop_issue"] = data.get("role") == "admin"
     try:
         from backend.services import ts_service as ts_svc
 
@@ -165,6 +232,14 @@ def _enrich_user_flags(db: Session, data: dict) -> dict:
         data["can_ncr_register"] = True
         data["can_edit_ncr_register"] = data.get("role") in {"admin", "management"} or bool(data.get("is_otk"))
         data["can_rw_register"] = data.get("role") in {"admin", "management"}
+    try:
+        from backend.services import otk_datasheet_service as otk_ds
+
+        data["can_otk_datasheets"] = otk_ds.can_view_datasheets(db, data)
+        data["can_manage_otk_datasheets"] = otk_ds.can_manage_datasheets(db, data)
+    except Exception:
+        data["can_otk_datasheets"] = False
+        data["can_manage_otk_datasheets"] = False
     return data
 
 

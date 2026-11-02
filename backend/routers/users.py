@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import re
 import uuid
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from backend.audit import log_audit
@@ -219,6 +222,14 @@ def update_user(user_id: uuid.UUID, body: UserUpdate, request: Request, db: Sess
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    old_login = user.login
+    if body.login is not None and body.login != user.login:
+        taken = db.scalar(
+            select(User.id).where(func.lower(User.login) == body.login, User.id != user.id)
+        )
+        if taken:
+            raise HTTPException(status_code=409, detail=f"Логин {body.login} уже занят")
+        user.login = body.login
     if body.role is not None:
         user.role = body.role
     if "job_title" in body.model_fields_set and "position_id" not in body.model_fields_set:
@@ -270,6 +281,10 @@ def update_user(user_id: uuid.UUID, body: UserUpdate, request: Request, db: Sess
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     if body.email_notifications is not None:
         user.email_notifications = bool(body.email_notifications)
+    if user.login != old_login:
+        from backend.login_security import login_limiter
+
+        login_limiter.clear_for_login(old_login)
     log_audit(
         db,
         request=request,
@@ -313,4 +328,114 @@ def delete_user(user_id: uuid.UUID, request: Request, db: Session = Depends(get_
         meta={"revoked_sessions": revoked_sessions},
     )
     db.commit()
+    return {"ok": True}
+
+
+_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+# Личные строки учётки. Документы, авторы и уже поставленные подписи не трогаем.
+_ACCOUNT_ROWS = (
+    "DELETE FROM sessions WHERE user_id = :uid",
+    "DELETE FROM notifications WHERE user_id = :uid",
+    "DELETE FROM chat_members WHERE user_id = :uid",
+    "DELETE FROM department_heads WHERE user_id = :uid",
+    "DELETE FROM request_watchers WHERE user_id = :uid",
+    "DELETE FROM project_members WHERE user_id = :uid",
+    "DELETE FROM personal_task_shares WHERE user_id = :uid",
+    "DELETE FROM conference_bookings WHERE user_id = :uid",
+    "DELETE FROM ack_signers WHERE user_id = :uid AND status <> 'approved'",
+    "DELETE FROM personal_tasks WHERE user_id = :uid",
+    "DELETE FROM personal_task_categories WHERE user_id = :uid",
+)
+
+
+def _nullable_user_links(db: Session) -> list[tuple[str, str]]:
+    rows = db.execute(
+        text(
+            """
+            SELECT tc.table_name, kcu.column_name
+            FROM information_schema.table_constraints tc
+            JOIN information_schema.key_column_usage kcu
+              ON tc.constraint_name = kcu.constraint_name
+             AND tc.table_schema = kcu.table_schema
+            JOIN information_schema.referential_constraints rc
+              ON tc.constraint_name = rc.constraint_name
+             AND tc.table_schema = rc.constraint_schema
+            JOIN information_schema.constraint_column_usage ccu
+              ON rc.unique_constraint_name = ccu.constraint_name
+             AND rc.unique_constraint_schema = ccu.constraint_schema
+            JOIN information_schema.columns c
+              ON c.table_schema = tc.table_schema
+             AND c.table_name = tc.table_name
+             AND c.column_name = kcu.column_name
+            WHERE tc.constraint_type = 'FOREIGN KEY'
+              AND tc.table_schema = 'public'
+              AND ccu.table_name = 'users'
+              AND ccu.column_name = 'id'
+              AND c.is_nullable = 'YES'
+            """
+        )
+    ).all()
+    links: list[tuple[str, str]] = []
+    for table_name, column_name in rows:
+        if _IDENT.fullmatch(table_name) and _IDENT.fullmatch(column_name):
+            links.append((table_name, column_name))
+    return links
+
+
+def purge_user_account(db: Session, actor: dict, user: User, request: Request | None = None) -> None:
+    if str(user.id) == str(actor.get("id")):
+        raise HTTPException(status_code=400, detail="Нельзя удалить свою учётку")
+    if user.role == "admin":
+        admin_count = db.scalar(select(func.count()).select_from(User).where(User.role == "admin"))
+        if admin_count <= 1:
+            raise HTTPException(status_code=400, detail="Нельзя удалить последнего администратора")
+    login = user.login
+    before = user_to_dict(user)
+    avatar_name = user.avatar_path
+    for statement in _ACCOUNT_ROWS:
+        db.execute(text(statement), {"uid": user.id})
+    for table_name, column_name in _nullable_user_links(db):
+        db.execute(
+            text(f'UPDATE "{table_name}" SET "{column_name}" = NULL WHERE "{column_name}" = :uid'),
+            {"uid": user.id},
+        )
+    log_audit(
+        db,
+        request=request,
+        actor=actor,
+        action="user.deleted",
+        entity_type="user",
+        entity_id=login,
+        before=before,
+        after=None,
+    )
+    user_id = user.id
+    db.expunge(user)
+    db.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": user_id})
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Нельзя удалить: пользователь указан в документах. Отключите учётку, если нужно закрыть вход.",
+        ) from None
+    from backend.login_security import login_limiter
+
+    login_limiter.clear_for_login(login)
+    if avatar_name:
+        from backend.config import get_settings
+
+        path = get_settings().avatars_path / Path(avatar_name).name
+        path.unlink(missing_ok=True)
+
+
+@router.delete("/{user_id}/permanent")
+def purge_user(user_id: uuid.UUID, request: Request, db: Session = Depends(get_db)):
+    actor = require_admin(request)
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    purge_user_account(db, actor, user, request)
     return {"ok": True}

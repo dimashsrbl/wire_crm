@@ -67,12 +67,12 @@ def _ncr(**kw):
 
 
 def test_register_columns_match_journal() -> None:
-    """13 колонок ровно как в журнале ОТК."""
+    """Колонки регистра без комментария."""
     assert reg.REGISTER_COLUMNS == (
         "№",
         "Дата / Date",
         "NCR",
-        "Продукт / Product",
+        "Продукт",
         "Деталь / Part No",
         "Серийный номер",
         "Несоответствие",
@@ -81,7 +81,6 @@ def test_register_columns_match_journal() -> None:
         "Решение / Disposition",
         "№ документа по решению / Doc number",
         "Статус / Status",
-        "Комментарий",
     )
     assert [n for n, _ in reg.REGISTER_STATUSES] == [
         "Открыто",
@@ -90,6 +89,7 @@ def test_register_columns_match_journal() -> None:
         "Исправление",
         "Проверка",
         "Закрыто",
+        "Внешний",
         "Аннулировано",
     ]
     assert reg.DISPOSITIONS == ("REWORK", "CON", "DEV", "ECP", "MR", "SCRAP")
@@ -133,7 +133,8 @@ def test_crm_fills_row_but_keeps_journal_supplier_date_and_comment() -> None:
     assert entry.supplier_name == "КПИ"
     assert entry.comment == "из журнала"
     assert entry.product_name == "WT/26-002"
-    assert entry.part_name == "WT/AR/9152, RevA"
+    # Наименование NCR в регистре = название детали из карточки
+    assert entry.part_name == "H15B DRIVELINE/CTIS"
     assert entry.serial_number == "15208WT"
     assert entry.nonconformity == "На boot 222K152 обнаружен порез."
     assert entry.root_cause == "Механическое повреждение при монтаже"
@@ -151,10 +152,10 @@ def test_crm_empty_fields_do_not_erase_journal_text() -> None:
     assert entry.nonconformity == "Повреждение Boot"
 
 
-def test_manual_register_status_survives_until_ncr_closes() -> None:
+def test_register_status_always_follows_crm_card() -> None:
     entry = _entry(register_status="Изоляция")
     reg._apply_ncr_to_entry(entry, _ncr(status="tech_work"))
-    assert entry.register_status == "Изоляция"
+    assert entry.register_status == "Анализ"
     reg._apply_ncr_to_entry(entry, _ncr(status="closed"))
     assert entry.register_status == "Закрыто"
 
@@ -193,8 +194,8 @@ def test_export_keeps_journal_layout() -> None:
 
     wb = openpyxl.load_workbook(io.BytesIO(blob))
     ws = wb["NCR"]
-    assert ws.max_column == 13
-    assert [ws.cell(1, i).value for i in range(1, 14)] == list(reg.REGISTER_COLUMNS)
+    assert ws.max_column == 12
+    assert [ws.cell(1, i).value for i in range(1, 13)] == list(reg.REGISTER_COLUMNS)
     assert ws.cell(1, 1).fill.start_color.rgb.endswith("B4C6E7")
     assert ws.cell(1, 1).font.bold is True
     assert ws.freeze_panes == "A2"

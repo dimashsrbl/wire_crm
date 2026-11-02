@@ -44,6 +44,14 @@ def test_new_pr_route_places_buyer_before_office_manager() -> None:
     assert "and not buyer_prices_flow" in inspect.getsource(aps.decide_task)
 
 
+def test_tech_director_app_does_not_put_mark_signature_in_export() -> None:
+    """Техдир назначает закупщика (APP), но Mark-подпись в бланк не ставится."""
+    assert prs._pr_export_puts_mark_signature("technical_director", "APP") is False
+    assert prs._pr_export_puts_mark_signature("procurement", "APP") is True
+    assert prs._pr_export_puts_mark_signature("direct_manager", "APP") is True
+    assert prs._pr_export_puts_mark_signature("technical_director", "REJ") is False
+
+
 def test_procurement_prices_are_required_for_every_line(monkeypatch) -> None:
     first_id = uuid4()
     second_id = uuid4()

@@ -400,6 +400,9 @@ def upload_pdf(db: Session, user: dict[str, Any], redline_id: uuid.UUID, file: U
     row.pdf_name = (original_name or path.name)[:256]
     row.updated_at = _now()
     db.commit()
+    from backend.integration.document_ingest import schedule_ingest
+
+    schedule_ingest(row.id, path, row.pdf_name or path.name, row.number)
     return get_redline(db, user, redline_id)
 
 

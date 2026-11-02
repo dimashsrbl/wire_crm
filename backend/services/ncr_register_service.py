@@ -16,7 +16,16 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from backend.config import ROOT_DIR
-from backend.models.orm import NcrNumberSeq, NcrRegisterEntry, NcrReport, User
+from backend.models.orm import (
+    DevconRequest,
+    EcpRequest,
+    MrRequest,
+    NcrNumberSeq,
+    NcrRegisterEntry,
+    NcrReport,
+    ReworkRequest,
+    User,
+)
 from backend.services import ncr_service as ncr_svc
 from backend.user_names import user_name_fields
 
@@ -31,7 +40,7 @@ REGISTER_COLUMNS = (
     "№",
     "Дата / Date",
     "NCR",
-    "Продукт / Product",
+    "Продукт",
     "Деталь / Part No",
     "Серийный номер",
     "Несоответствие",
@@ -40,7 +49,6 @@ REGISTER_COLUMNS = (
     "Решение / Disposition",
     "№ документа по решению / Doc number",
     "Статус / Status",
-    "Комментарий",
 )
 
 # Статусы регистра с описанием по форме (лист-справочник журнала).
@@ -51,6 +59,7 @@ REGISTER_STATUSES = (
     ("Исправление", "Выполняются КД или переделка (Раздел 4.2)."),
     ("Проверка", "Оценка результативности (Раздел 6)."),
     ("Закрыто", "Запрошенные действия завершены (Раздел 5)."),
+    ("Внешний", "Внешний NCR (legacy; новые идут по общему маршруту)."),
     ("Аннулировано", "Ошибка регистрации."),
 )
 _STATUS_SET = {name for name, _ in REGISTER_STATUSES}
@@ -63,6 +72,7 @@ CRM_STATUS_TO_REGISTER = {
     "tech_work": "Анализ",
     "otk_close": "Проверка",
     "closed": "Закрыто",
+    "external": "Внешний",
 }
 
 # Решения из п.4.2 карточки NCR в порядке формы: флаг, номер документа, код.
@@ -272,6 +282,7 @@ def _apply_ncr_to_entry(entry: NcrRegisterEntry, row: NcrReport) -> bool:
         entry.serial_number,
         entry.nonconformity,
         entry.root_cause,
+        entry.supplier_name,
         entry.disposition,
         entry.doc_number,
         entry.register_status,
@@ -279,12 +290,17 @@ def _apply_ncr_to_entry(entry: NcrRegisterEntry, row: NcrReport) -> bool:
     entry.ncr_id = row.id
     if entry.entry_date is None and row.created_at:
         entry.entry_date = row.created_at.date()
+    # Наименование NCR (part_name) всегда из названия детали карточки — даже если раньше
+    # в журнале лежал только Part No (иначе поиск по «lighting» не находит).
+    title = (row.product_name or "").strip() or (row.part_number or "").strip()
+    if title:
+        entry.part_name = title
     for field, value in (
         ("product_name", row.project_name),
-        ("part_name", row.part_number or row.product_name),
         ("serial_number", row.serial_number),
         ("nonconformity", row.description),
         ("root_cause", row.root_cause_analysis),
+        ("supplier_name", getattr(row, "supplier_name", None) or ""),
     ):
         text = (value or "").strip()
         if text:
@@ -294,8 +310,10 @@ def _apply_ncr_to_entry(entry: NcrRegisterEntry, row: NcrReport) -> bool:
         entry.disposition = disposition
     if docs:
         entry.doc_number = docs[:128]
+    # Статус регистра всегда тянем из CRM для связанных карточек
+    # (раньше «Открыто» не переписывалось на Анализ/Проверка/Закрыто).
     derived_status = CRM_STATUS_TO_REGISTER.get(row.status)
-    if derived_status and (not entry.register_status or row.status == "closed"):
+    if derived_status:
         entry.register_status = derived_status
     after = (
         entry.ncr_id,
@@ -305,6 +323,7 @@ def _apply_ncr_to_entry(entry: NcrRegisterEntry, row: NcrReport) -> bool:
         entry.serial_number,
         entry.nonconformity,
         entry.root_cause,
+        entry.supplier_name,
         entry.disposition,
         entry.doc_number,
         entry.register_status,
@@ -315,11 +334,19 @@ def _apply_ncr_to_entry(entry: NcrRegisterEntry, row: NcrReport) -> bool:
     return False
 
 
-def sync_register_from_ncr(db: Session, row: NcrReport) -> NcrRegisterEntry:
+def sync_register_from_ncr(db: Session, row: NcrReport) -> NcrRegisterEntry | None:
     """Создать/обновить строку регистра по карточке NCR из системы."""
     yy = (row.year_yy or datetime.now(timezone.utc).strftime("%y")).zfill(2)[-2:]
     number = normalize_register_number(row.number_suffix or row.display_number)
     entry = db.scalar(select(NcrRegisterEntry).where(NcrRegisterEntry.ncr_id == row.id))
+    if not number:
+        if entry is None:
+            return None
+        updated = _apply_ncr_to_entry(entry, row)
+        db.flush()
+        entry._sync_changed = updated  # type: ignore[attr-defined]
+        return entry
+    created = False
     if entry is None:
         entry = db.scalar(
             select(NcrRegisterEntry).where(
@@ -329,10 +356,12 @@ def sync_register_from_ncr(db: Session, row: NcrReport) -> NcrRegisterEntry:
     if entry is None:
         entry = NcrRegisterEntry(year_yy=yy, number=number, from_import=False)
         db.add(entry)
+        created = True
     entry.year_yy = yy
     entry.number = number
-    _apply_ncr_to_entry(entry, row)
+    updated = _apply_ncr_to_entry(entry, row)
     db.flush()
+    entry._sync_changed = created or updated  # type: ignore[attr-defined]
     return entry
 
 
@@ -381,10 +410,8 @@ def _import_legacy_journal(db: Session) -> int:
 
 
 def ensure_register(db: Session) -> None:
-    """Идемпотентно: импорт старого журнала + строки по всем NCR из системы."""
-    changed = False
-    if db.scalar(select(NcrRegisterEntry.id).limit(1)) is None:
-        changed = _import_legacy_journal(db) > 0
+    """Идемпотентно: дотянуть старый журнал + все карточки NCR из системы."""
+    changed = _import_legacy_journal(db) > 0
     rows = db.scalars(
         select(NcrReport).options(
             joinedload(NcrReport.creator),
@@ -392,18 +419,138 @@ def ensure_register(db: Session) -> None:
         )
     ).unique().all()
     for row in rows:
-        entry = db.scalar(select(NcrRegisterEntry).where(NcrRegisterEntry.ncr_id == row.id))
-        if entry is None:
-            sync_register_from_ncr(db, row)
-            changed = True
-        elif _apply_ncr_to_entry(entry, row):
+        entry = sync_register_from_ncr(db, row)
+        if entry is not None and getattr(entry, "_sync_changed", False):
             changed = True
     if changed:
         db.commit()
 
 
+def _form_link(code: str, form_id: uuid.UUID, number: str, href_prefix: str) -> dict[str, Any]:
+    num = (number or "").strip()
+    return {
+        "code": code,
+        "id": str(form_id),
+        "number": num,
+        "href": f"#{href_prefix}/{form_id}",
+    }
+
+
+def _links_by_ncr_id(db: Session, ncr_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[dict[str, Any]]]:
+    """Связанные формы (RW/MR/ECP/DEV-CON) по ncr_id."""
+    out: dict[uuid.UUID, list[dict[str, Any]]] = {nid: [] for nid in ncr_ids}
+    if not ncr_ids:
+        return out
+
+    for row in db.scalars(select(ReworkRequest).where(ReworkRequest.ncr_id.in_(ncr_ids))).all():
+        if row.ncr_id in out:
+            out[row.ncr_id].append(_form_link("REWORK", row.id, row.number or "", "rw"))
+
+    for row in db.scalars(select(MrRequest).where(MrRequest.ncr_id.in_(ncr_ids))).all():
+        if row.ncr_id in out:
+            out[row.ncr_id].append(_form_link("MR", row.id, row.number or "", "mr"))
+
+    for row in db.scalars(select(EcpRequest).where(EcpRequest.ncr_id.in_(ncr_ids))).all():
+        if row.ncr_id in out:
+            out[row.ncr_id].append(_form_link("ECP", row.id, row.number or "", "ecp"))
+
+    for row in db.scalars(select(DevconRequest).where(DevconRequest.ncr_id.in_(ncr_ids))).all():
+        if row.ncr_id in out:
+            # CON / DEV в журнале — оба ведут на DEV-CON
+            out[row.ncr_id].append(_form_link("CON", row.id, row.number or "", "devcon"))
+            out[row.ncr_id].append(_form_link("DEV", row.id, row.number or "", "devcon"))
+
+    return out
+
+
+def _lookup_forms_by_numbers(db: Session, numbers: set[str]) -> dict[str, dict[str, Any]]:
+    """Номер документа (upper) → ссылка на форму."""
+    index: dict[str, dict[str, Any]] = {}
+    wanted = {n.strip().upper() for n in numbers if (n or "").strip()}
+    if not wanted:
+        return index
+
+    def put(link: dict[str, Any]) -> None:
+        num = (link.get("number") or "").strip().upper()
+        if num in wanted and num not in index:
+            index[num] = link
+
+    for rid, number in db.execute(
+        select(ReworkRequest.id, ReworkRequest.number).where(ReworkRequest.number.in_(wanted))
+    ).all():
+        put(_form_link("REWORK", rid, number or "", "rw"))
+    for rid, number in db.execute(
+        select(MrRequest.id, MrRequest.number).where(MrRequest.number.in_(wanted))
+    ).all():
+        put(_form_link("MR", rid, number or "", "mr"))
+    for rid, number in db.execute(
+        select(EcpRequest.id, EcpRequest.number).where(EcpRequest.number.in_(wanted))
+    ).all():
+        put(_form_link("ECP", rid, number or "", "ecp"))
+    for rid, number in db.execute(
+        select(DevconRequest.id, DevconRequest.number).where(DevconRequest.number.in_(wanted))
+    ).all():
+        link = _form_link("DEV", rid, number or "", "devcon")
+        put(link)
+        put({**link, "code": "CON"})
+    return index
+
+
+def _attach_form_links(
+    db: Session,
+    items: list[dict[str, Any]],
+    *,
+    by_ncr: dict[uuid.UUID, list[dict[str, Any]]],
+) -> None:
+    pending_numbers: set[str] = set()
+    for item in items:
+        for token in re.split(r"[,;/]+", item.get("doc_number") or ""):
+            num = token.strip().upper()
+            if num:
+                pending_numbers.add(num)
+    by_number = _lookup_forms_by_numbers(db, pending_numbers)
+
+    for item in items:
+        links: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def add(link: dict[str, Any] | None) -> None:
+            if not link:
+                return
+            key = (link.get("code") or "", link.get("id") or "")
+            if key in seen:
+                return
+            seen.add(key)
+            links.append(link)
+
+        ncr_raw = item.get("ncr_id")
+        if ncr_raw:
+            try:
+                for link in by_ncr.get(uuid.UUID(str(ncr_raw)), []):
+                    add(link)
+            except (TypeError, ValueError):
+                pass
+
+        for token in re.split(r"[,;/]+", item.get("doc_number") or ""):
+            num = token.strip().upper()
+            if not num:
+                continue
+            hit = by_number.get(num)
+            if hit:
+                add(hit)
+
+        item["form_links"] = links
+
+
 def _entry_dict(entry: NcrRegisterEntry, *, can_edit: bool = False) -> dict[str, Any]:
     row = entry.ncr
+    # Наименование NCR: из живой карточки (название детали), иначе из строки регистра / legacy
+    ncr_title = ""
+    ncr_kind = None
+    if row is not None:
+        ncr_title = (row.product_name or "").strip() or (row.part_number or "").strip()
+        ncr_kind = (getattr(row, "ncr_kind", None) or "internal").strip().lower()
+    part_display = ncr_title or (entry.part_name or "")
     return {
         "id": str(entry.id),
         "year_yy": entry.year_yy,
@@ -411,7 +558,9 @@ def _entry_dict(entry: NcrRegisterEntry, *, can_edit: bool = False) -> dict[str,
         "display_number": (row.display_number if row else legacy_display_number(entry.number)),
         "date": entry.entry_date.isoformat() if entry.entry_date else None,
         "product_name": entry.product_name or "",
-        "part_name": entry.part_name or "",
+        "part_name": part_display,
+        "ncr_title": part_display,
+        "ncr_kind": ncr_kind,  # internal | external | None (legacy журнал)
         "serial_number": entry.serial_number or "",
         "nonconformity": entry.nonconformity or "",
         "root_cause": entry.root_cause or "",
@@ -426,6 +575,7 @@ def _entry_dict(entry: NcrRegisterEntry, *, can_edit: bool = False) -> dict[str,
         "initiator": _short(row.creator) if row else "",
         "from_import": bool(entry.from_import),
         "can_edit": can_edit,
+        "form_links": [],
     }
 
 
@@ -451,8 +601,12 @@ def list_register(
     if year_yy:
         stmt = stmt.where(NcrRegisterEntry.year_yy == year_yy.strip()[-2:])
     entries = db.scalars(stmt).unique().all()
-    entries = sorted(entries, key=lambda e: (e.year_yy, _suffix_numeric(e.number)))
+    entries = sorted(entries, key=lambda e: (e.year_yy, _suffix_numeric(e.number)), reverse=True)
     items = [_entry_dict(e, can_edit=can_edit) for e in entries]
+
+    ncr_ids = [e.ncr_id for e in entries if e.ncr_id]
+    by_ncr = _links_by_ncr_id(db, ncr_ids)
+    _attach_form_links(db, items, by_ncr=by_ncr)
 
     needle = (q or "").strip().lower()
     if needle:
@@ -582,17 +736,16 @@ def export_register_xlsx(db: Session, user: dict[str, Any]) -> bytes:
             item.get("disposition") or "",
             item.get("doc_number") or "",
             item.get("register_status") or "",
-            item.get("comment") or "",
         ]
         for col, value in enumerate(values, start=1):
             cell = ws.cell(i + 1, col, value)
             cell.border = thin
             cell.alignment = Alignment(wrap_text=True, vertical="top")
 
-    widths = [4.7, 14.1, 13.7, 22.6, 51.0, 20.0, 55.6, 30.9, 39.9, 26.6, 29.6, 19.7, 21.0]
+    widths = [4.7, 14.1, 13.7, 22.6, 51.0, 20.0, 55.6, 30.9, 39.9, 26.6, 29.6, 19.7]
     for col, width in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(col)].width = width
-    ws.auto_filter.ref = f"A1:M{max(1, len(items) + 1)}"
+    ws.auto_filter.ref = f"A1:L{max(1, len(items) + 1)}"
     ws.freeze_panes = "A2"
 
     # Лист-справочник как в исходном журнале: статусы и допустимые решения.

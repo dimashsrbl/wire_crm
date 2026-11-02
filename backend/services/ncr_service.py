@@ -17,7 +17,7 @@ from fastapi import HTTPException, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
-from backend.access import get_head_for_department, is_workshop_head, is_workshop_head_user_id
+from backend.access import is_workshop_head, is_workshop_head_user_id
 from backend.config import ROOT_DIR
 from backend.models.orm import Department, NcrAttachment, NcrReport, User
 from backend.services.notification_service import notify
@@ -34,10 +34,18 @@ TEMPLATE_CANDIDATES = (
 )
 
 STATUS_LABELS = {
-    "tech_assign": "Назначение технолога",
-    "tech_work": "У технологов",
+    "tech_assign": "Открыт",
+    "tech_work": "Открыт",
     "otk_close": "Закрытие ОТК",
     "closed": "Закрыт",
+    "external": "Внешний",
+}
+
+NCR_KIND_INTERNAL = "internal"
+NCR_KIND_EXTERNAL = "external"
+NCR_KIND_LABELS = {
+    NCR_KIND_INTERNAL: "Внутренний",
+    NCR_KIND_EXTERNAL: "Внешний",
 }
 
 YESNO = {"yes", "no"}
@@ -75,6 +83,23 @@ def _parse_yn(raw: Any) -> str | None:
     if s in YESNO:
         return s
     raise HTTPException(status_code=400, detail=f"Ожидается Да/Нет, получено: {raw}")
+
+
+def _is_external(row: NcrReport) -> bool:
+    return (getattr(row, "ncr_kind", None) or NCR_KIND_INTERNAL) == NCR_KIND_EXTERNAL
+
+
+def _can_edit_external(db: Session, user: dict[str, Any], row: NcrReport) -> bool:
+    """Legacy soft-edit: только старые карточки со status=external (до общего маршрута)."""
+    if not _is_external(row) or (getattr(row, "status", None) or "") != "external":
+        return False
+    if user.get("role") in {"admin", "management"}:
+        return True
+    try:
+        uid = uuid.UUID(user["id"])
+    except (TypeError, ValueError):
+        return False
+    return is_otk_user_id(db, uid)
 
 
 def _user_brief(user: User | None) -> dict[str, Any] | None:
@@ -125,7 +150,16 @@ def _is_otk_user(user: User) -> bool:
 
 
 def _is_tech_user(user: User) -> bool:
-    return _is_dept_user(user, codes={"tech"}, hints=("технолог", "tech", "технолог"))
+    """Только отдел технологов. Hint «tech» нельзя — матчится на «WireTech» в должности (склад)."""
+    dept = getattr(user, "department", None)
+    code = (getattr(dept, "code", None) or "").lower()
+    if code in {"warehouse", "otk", "production", "procurement", "logistics"}:
+        return False
+    return _is_dept_user(
+        user,
+        codes={"tech"},
+        hints=("технолог", "technolog", "инженер-технолог"),
+    )
 
 
 def _load_user(db: Session, user_id: uuid.UUID) -> User | None:
@@ -271,6 +305,8 @@ def _can_edit_initiator(db: Session, user: dict[str, Any], row: NcrReport) -> bo
 
 
 def _can_manage_attachments(db: Session, user: dict[str, Any], row: NcrReport) -> bool:
+    if _can_edit_external(db, user, row):
+        return True
     if row.status == "closed":
         return False
     if _can_edit_initiator(db, user, row):
@@ -321,35 +357,66 @@ def _normalize_suffix(raw: str) -> str:
     return s
 
 
+def _active_tech_ids(db: Session) -> list[uuid.UUID]:
+    rows = db.scalars(select(User).where(User.is_active.is_(True))).all()
+    return [u.id for u in rows if _is_tech_user(u)]
+
+
+def _notify_techs(db: Session, row: NcrReport, title: str, body: str) -> None:
+    for uid in _active_tech_ids(db):
+        notify(
+            db,
+            user_id=uid,
+            ntype="ncr",
+            title=title,
+            body=body,
+            entity_type="ncr",
+            entity_id=str(row.id),
+        )
+
+
+def _can_fill_tech(db: Session, user: dict[str, Any], row: NcrReport) -> bool:
+    """Раздел 5 открыт всем технологам, пока NCR не сдан на закрытие (и внутренний, и внешний)."""
+    if row.initiator_edit_unlocked_at is not None:
+        return False
+    if row.status not in {"tech_assign", "tech_work"}:
+        return False
+    if user.get("role") in {"admin", "management"}:
+        return True
+    try:
+        uid = uuid.UUID(user["id"])
+    except (TypeError, ValueError):
+        return False
+    return is_tech_user_id(db, uid)
+
+
 def _ncr_dict(db: Session, user: dict[str, Any], row: NcrReport) -> dict[str, Any]:
     uid = uuid.UUID(user["id"])
     status = row.status
     edit_unlocked = row.initiator_edit_unlocked_at is not None
     can_edit_initiator = _can_edit_initiator(db, user, row)
-    can_assign = status == "tech_assign" and is_tech_head(db, user) and not edit_unlocked
-    can_tech_edit = (
-        status == "tech_work"
-        and not edit_unlocked
-        and (
-            user.get("role") in {"admin", "management"}
-            or (row.tech_assignee_id and row.tech_assignee_id == uid)
-        )
-    )
+    can_edit_external = _can_edit_external(db, user, row)
+    can_assign = False
+    can_tech_edit = _can_fill_tech(db, user, row)
     can_close = (
         status == "otk_close"
         and not edit_unlocked
         and (user.get("role") in {"admin", "management"} or row.closer_id == uid)
     )
+    ncr_kind = getattr(row, "ncr_kind", None) or NCR_KIND_INTERNAL
     return {
         "id": str(row.id),
         "display_number": row.display_number,
         "number_suffix": row.number_suffix,
         "year_yy": row.year_yy,
+        "ncr_kind": ncr_kind,
+        "ncr_kind_label": NCR_KIND_LABELS.get(ncr_kind, ncr_kind),
         "project_name": row.project_name or "",
         "product_name": row.product_name or "",
         "part_number": row.part_number or "",
         "serial_number": row.serial_number or "",
         "description": row.description or "",
+        "supplier_name": getattr(row, "supplier_name", None) or "",
         "illustration_url": _legacy_illustration_url(row),
         "illustration_name": (row.attachments[0].original_name if row.attachments else None)
         or row.illustration_name
@@ -405,6 +472,7 @@ def _ncr_dict(db: Session, user: dict[str, Any], row: NcrReport) -> dict[str, An
         "can_tech_edit": can_tech_edit,
         "can_close": can_close,
         "can_edit_initiator": can_edit_initiator,
+        "can_edit_external": can_edit_external,
         "can_resubmit_initiator": can_edit_initiator,
         "initiator_edit_unlocked_at": (
             row.initiator_edit_unlocked_at.isoformat() if row.initiator_edit_unlocked_at else None
@@ -436,10 +504,24 @@ def _linked_doc_fields(db: Session, row: NcrReport) -> dict[str, Any]:
         linked_rw = rw_svc.linked_rw_brief(db, row.id)
     except Exception:
         linked_rw = None
+    try:
+        from backend.services import devcon_service as devcon_svc
+
+        linked_devcon = devcon_svc.linked_devcon_brief(db, row.id)
+    except Exception:
+        linked_devcon = None
+    try:
+        from backend.services import ecp_service as ecp_svc
+
+        linked_ecp = ecp_svc.linked_ecp_brief(db, row.id)
+    except Exception:
+        linked_ecp = None
     return {
         "linked_mr": linked_mr,
         "linked_dr": linked_dr,
         "linked_rw": linked_rw,
+        "linked_devcon": linked_devcon,
+        "linked_ecp": linked_ecp,
         "mfg_blocks_submit": False,
         "ecp_blocks_submit": False,
         "rework_blocks_submit": False,
@@ -470,19 +552,11 @@ def meta(db: Session, user: dict[str, Any]) -> dict[str, Any]:
         "next_number_suffix": next_suffix,
         "next_display_number": next_display,
         "status_labels": STATUS_LABELS,
+        "ncr_kind_labels": NCR_KIND_LABELS,
     }
 
 
-
-
-def create_ncr(
-    db: Session,
-    user: dict[str, Any],
-    body: dict[str, Any],
-    illustrations: list[UploadFile] | None = None,
-) -> dict[str, Any]:
-    if not can_create_ncr(db, user):
-        raise HTTPException(status_code=403, detail="NCR могут создавать только сотрудники ОТК")
+def _alloc_ncr_number(db: Session, body: dict[str, Any]) -> tuple[str, str, str]:
     from backend.services import ncr_register_service as ncr_reg
 
     year_yy = date.today().strftime("%y")
@@ -496,6 +570,65 @@ def create_ncr(
     exists = db.scalar(select(NcrReport.id).where(NcrReport.display_number == display))
     if exists:
         raise HTTPException(status_code=409, detail=f"Номер {display} уже занят")
+    return year_yy, suffix, display
+
+
+def _apply_soft_text(row: NcrReport, body: dict[str, Any]) -> None:
+    """Мягкое заполнение: пустые поля допустимы (внешний NCR)."""
+    row.project_name = str(body.get("project_name") or "").strip()[:256]
+    row.product_name = str(body.get("product_name") or "").strip()[:512]
+    row.part_number = str(body.get("part_number") or "").strip()[:256]
+    row.serial_number = str(body.get("serial_number") or "").strip()[:256]
+    row.description = str(body.get("description") or "").strip()
+    row.supplier_name = str(body.get("supplier_name") or "").strip()[:256]
+    row.similar_defect = _parse_yn(body.get("similar_defect"))
+    row.similar_qty = str(body.get("similar_qty") or "").strip()[:64] or None
+    row.detection_stage = str(body.get("detection_stage") or "").strip()[:256] or None
+    row.has_tag = _parse_yn(body.get("has_tag"))
+    row.quarantine = _parse_yn(body.get("quarantine"))
+    row.supplier_issue = _parse_yn(body.get("supplier_issue"))
+    row.car_number = str(body.get("car_number") or "").strip()[:128] or None
+    row.identification_remarks = str(body.get("identification_remarks") or "").strip() or None
+    row.cause_operator = _parse_yn(body.get("cause_operator"))
+    row.cause_equipment = _parse_yn(body.get("cause_equipment"))
+    row.cause_drawing = _parse_yn(body.get("cause_drawing"))
+    row.cause_supplier = _parse_yn(body.get("cause_supplier"))
+    row.cause_storage = _parse_yn(body.get("cause_storage"))
+    row.cause_other = _parse_yn(body.get("cause_other"))
+    row.cause_remarks = str(body.get("cause_remarks") or "").strip() or None
+    row.root_cause_analysis = str(body.get("root_cause_analysis") or "").strip() or None
+    row.corrective_requirements = str(body.get("corrective_requirements") or "").strip() or None
+    for prefix in ("concession", "rework", "scrap", "mfg", "ecp"):
+        yn = body.get(f"disp_{prefix}")
+        if yn is not None:
+            setattr(row, f"disp_{prefix}", _parse_yn(yn))
+        qty = body.get(f"disp_{prefix}_qty")
+        if qty is not None:
+            setattr(row, f"disp_{prefix}_qty", str(qty).strip()[:64] or None)
+        doc = body.get(f"disp_{prefix}_doc")
+        if doc is not None:
+            setattr(row, f"disp_{prefix}_doc", str(doc).strip()[:128] or None)
+    if "actions_completed" in body:
+        row.actions_completed = _parse_yn(body.get("actions_completed"))
+    if "register_updated" in body:
+        row.register_updated = _parse_yn(body.get("register_updated"))
+
+
+def create_ncr(
+    db: Session,
+    user: dict[str, Any],
+    body: dict[str, Any],
+    illustrations: list[UploadFile] | None = None,
+) -> dict[str, Any]:
+    if not can_create_ncr(db, user):
+        raise HTTPException(status_code=403, detail="NCR могут создавать только сотрудники ОТК")
+    kind = str(body.get("ncr_kind") or NCR_KIND_INTERNAL).strip().lower()
+    if kind not in {NCR_KIND_INTERNAL, NCR_KIND_EXTERNAL}:
+        raise HTTPException(status_code=400, detail="Укажите тип NCR: внутренний или внешний")
+
+    from backend.services import ncr_register_service as ncr_reg
+
+    year_yy, suffix, display = _alloc_ncr_number(db, body)
 
     closer_raw = body.get("closer_id")
     if not closer_raw:
@@ -538,11 +671,13 @@ def create_ncr(
         number_suffix=suffix,
         display_number=display,
         year_yy=year_yy,
+        ncr_kind=kind,
         project_name=str(body.get("project_name") or "").strip()[:256],
         product_name=str(body.get("product_name") or "").strip()[:512],
         part_number=str(body.get("part_number") or "").strip()[:256],
         serial_number=str(body.get("serial_number") or "").strip()[:256],
         description=str(body.get("description") or "").strip(),
+        supplier_name=str(body.get("supplier_name") or "").strip()[:256],
         similar_defect=_parse_yn(body.get("similar_defect")),
         similar_qty=str(body.get("similar_qty") or "").strip()[:64] or None,
         detection_stage=str(body.get("detection_stage") or "").strip()[:256],
@@ -560,7 +695,7 @@ def create_ncr(
         cause_remarks=str(body.get("cause_remarks") or "").strip() or None,
         creator_id=uuid.UUID(user["id"]),
         closer_id=closer_id,
-        status="tech_assign",
+        status="tech_work",
         submitted_at=_now(),
     )
     db.add(row)
@@ -570,22 +705,40 @@ def create_ncr(
         if file is not None and getattr(file, "filename", None):
             _add_attachment_file(db, row, file)
 
-    # уведомить начальника технологов
-    tech_dept = _tech_dept_id(db)
-    head = get_head_for_department(db, tech_dept) if tech_dept else None
-    if head:
-        notify(
-            db,
-            user_id=head.id,
-            ntype="ncr",
-            title=f"{display}: назначьте технолога",
-            body=f"ОТК отправил NCR «{row.product_name}». Назначьте ответственного технолога.",
-            entity_type="ncr",
-            entity_id=str(row.id),
-        )
+    _notify_techs(
+        db,
+        row,
+        f"{display}: NCR у технологов",
+        f"ОТК отправил NCR «{row.product_name}». Раздел 5 может заполнить любой технолог. Подпись поставит тот, кто отправит на согласование.",
+    )
     ncr_reg.sync_register_from_ncr(db, row)
     db.commit()
     return _ncr_dict(db, user, _get(db, row.id))
+
+
+def save_external_ncr(
+    db: Session, user: dict[str, Any], ncr_id: uuid.UUID, body: dict[str, Any]
+) -> dict[str, Any]:
+    """Сохранение legacy-карточек со status=external (до общего маршрута с технологами)."""
+    row = _get(db, ncr_id)
+    if not _can_edit_external(db, user, row):
+        raise HTTPException(status_code=403, detail="Внешний NCR может править только ОТК")
+    closer_raw = body.get("closer_id")
+    if closer_raw:
+        try:
+            closer_id = uuid.UUID(str(closer_raw))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Некорректный ответственный") from exc
+        if not is_valid_otk_assignee_id(db, closer_id):
+            raise HTTPException(status_code=400, detail="Ответственный должен быть из ОТК")
+        row.closer_id = closer_id
+    _apply_soft_text(row, body)
+    row.updated_at = _now()
+    from backend.services import ncr_register_service as ncr_reg
+
+    ncr_reg.sync_register_from_ncr(db, row)
+    db.commit()
+    return _ncr_dict(db, user, _get(db, ncr_id))
 
 
 def _add_attachment_file(db: Session, row: NcrReport, file: UploadFile, *, caption: str = "") -> NcrAttachment:
@@ -704,11 +857,8 @@ def save_tech(db: Session, user: dict[str, Any], ncr_id: uuid.UUID, body: dict[s
     row = _get(db, ncr_id)
     if not _can_view(db, user, row):
         raise HTTPException(status_code=403, detail="Нет доступа")
-    uid = uuid.UUID(user["id"])
-    if row.status != "tech_work" or not (
-        user.get("role") in {"admin", "management"} or row.tech_assignee_id == uid
-    ):
-        raise HTTPException(status_code=403, detail="Редактирует только назначенный технолог")
+    if not _can_fill_tech(db, user, row):
+        raise HTTPException(status_code=403, detail="Раздел 5 заполняют технологи")
 
     row.root_cause_analysis = str(body.get("root_cause_analysis") or "").strip() or None
     row.corrective_requirements = str(body.get("corrective_requirements") or "").strip() or None
@@ -756,7 +906,25 @@ def submit_tech(db: Session, user: dict[str, Any], ncr_id: uuid.UUID, body: dict
                 detail="При «Запрос на производство = Да» создайте связанное ПЗ (кнопка в п.5.3), затем сдайте раздел 5",
             )
 
-    # Инженерное изменение (DevCon): пока только отметка «Да/Нет», без связанной формы.
+    if row.disp_concession == "yes":
+        from backend.services import devcon_service as devcon_svc
+
+        linked_devcon = devcon_svc.linked_devcon_brief(db, row.id)
+        if not linked_devcon:
+            raise HTTPException(
+                status_code=400,
+                detail="При «Разрешение на отступление = Да» создайте связанный DEV-CON (кнопка в п.5.3), затем сдайте раздел 5",
+            )
+
+    if row.disp_ecp == "yes":
+        from backend.services import ecp_service as ecp_svc
+
+        linked_ecp = ecp_svc.linked_ecp_brief(db, row.id)
+        if not linked_ecp:
+            raise HTTPException(
+                status_code=400,
+                detail="При «Инженерное изменение = Да» создайте связанный ECP (кнопка в п.5.3), затем сдайте раздел 5",
+            )
 
     if row.disp_rework == "yes":
         from backend.services import rw_service as rw_svc
@@ -769,17 +937,24 @@ def submit_tech(db: Session, user: dict[str, Any], ncr_id: uuid.UUID, body: dict
             )
 
     row.status = "otk_close"
+    row.tech_assignee_id = uuid.UUID(user["id"])
     row.tech_submitted_at = _now()
+    if not row.tech_assigned_at:
+        row.tech_assigned_at = row.tech_submitted_at
     row.updated_at = _now()
+    who = user.get("display_name") or user.get("login") or "Технолог"
     notify(
         db,
         user_id=row.closer_id,
         ntype="ncr",
         title=f"{row.display_number}: на закрытие",
-        body="Технологи отправили NCR на согласование / закрытие (п.6).",
+        body=f"{who} проверил раздел 5 и отправил NCR на согласование / закрытие (п.6).",
         entity_type="ncr",
         entity_id=str(row.id),
     )
+    from backend.services import ncr_register_service as ncr_reg
+
+    ncr_reg.sync_register_from_ncr(db, row)
     db.commit()
     return _ncr_dict(db, user, _get(db, ncr_id))
 
@@ -881,6 +1056,9 @@ def update_ncr_initiator(
         raise HTTPException(status_code=403, detail="Редактирование недоступно")
     _validate_initiator_body(body)
     _apply_initiator_fields(row, body, db)
+    from backend.services import ncr_register_service as ncr_reg
+
+    ncr_reg.sync_register_from_ncr(db, row)
     db.commit()
     return _ncr_dict(db, user, _get(db, ncr_id))
 
@@ -890,23 +1068,19 @@ def resubmit_ncr_after_edit(db: Session, user: dict[str, Any], ncr_id: uuid.UUID
     if not _can_edit_initiator(db, user, row):
         raise HTTPException(status_code=403, detail="Отправить можно только после одобрения редактирования")
     _clear_ncr_workflow(row)
-    row.status = "tech_assign"
+    row.status = "tech_work"
     row.initiator_edit_unlocked_at = None
     row.submitted_at = _now()
     row.updated_at = _now()
+    _notify_techs(
+        db,
+        row,
+        f"{row.display_number}: NCR снова у технологов",
+        f"ОТК повторно отправил NCR «{row.product_name}». Раздел 5 может заполнить любой технолог.",
+    )
+    from backend.services import ncr_register_service as ncr_reg
 
-    tech_dept = _tech_dept_id(db)
-    head = get_head_for_department(db, tech_dept) if tech_dept else None
-    if head:
-        notify(
-            db,
-            user_id=head.id,
-            ntype="ncr",
-            title=f"{row.display_number}: назначьте технолога",
-            body=f"ОТК повторно отправил NCR «{row.product_name}» после редактирования. Назначьте ответственного технолога.",
-            entity_type="ncr",
-            entity_id=str(row.id),
-        )
+    ncr_reg.sync_register_from_ncr(db, row)
     db.commit()
     return _ncr_dict(db, user, _get(db, ncr_id))
 
@@ -964,18 +1138,20 @@ def list_ncrs(db: Session, user: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         pending = False
         step = None
-        if row.status == "tech_assign" and is_tech_head(db, user):
-            pending, step = True, "Назначить технолога"
-        elif row.status == "tech_work" and row.tech_assignee_id == uid:
+        if row.status in {"tech_assign", "tech_work"} and is_tech_user_id(db, uid):
             pending, step = True, "Заполнить раздел 5"
         elif row.status == "otk_close" and row.closer_id == uid:
             pending, step = True, "Закрытие п.6"
+        ncr_kind = getattr(row, "ncr_kind", None) or NCR_KIND_INTERNAL
         items.append(
             {
                 "kind": "ncr",
                 "id": str(row.id),
                 "number": row.display_number,
+                "display_number": row.display_number,
                 "title": f"NCR {row.display_number}",
+                "ncr_kind": ncr_kind,
+                "ncr_kind_label": NCR_KIND_LABELS.get(ncr_kind, ncr_kind),
                 "status": row.status,
                 "status_label": STATUS_LABELS.get(row.status, row.status),
                 "type_name": "NCR",
@@ -985,9 +1161,17 @@ def list_ncrs(db: Session, user: dict[str, Any]) -> list[dict[str, Any]]:
                 "my_pending": pending,
                 "my_pending_step": step,
                 "initiator_name": _short(row.creator),
-                "product_name": row.product_name,
+                "closer_name": _short(row.closer),
+                "tech_assignee_name": _short(row.tech_assignee),
+                "product_name": row.product_name or "",
+                "project_name": row.project_name or "",
+                "part_number": row.part_number or "",
+                "serial_number": row.serial_number or "",
+                "description": row.description or "",
+                "detection_stage": row.detection_stage or "",
                 "updated_at": row.updated_at.isoformat() if row.updated_at else None,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
+                "closed_at": row.closed_at.isoformat() if row.closed_at else None,
                 "tech_assigned_at": row.tech_assigned_at.isoformat() if row.tech_assigned_at else None,
                 "tech_submitted_at": row.tech_submitted_at.isoformat() if row.tech_submitted_at else None,
                 "risk": ncr_risk_hint(
@@ -1133,8 +1317,9 @@ def export_docx(db: Session, user: dict[str, Any], ncr_id: uuid.UUID) -> bytes:
         t = tables[2]
         if len(t.rows) > 1:
             _set_text(t.rows[1].cells[2], _yn(row.similar_defect))
-            if len(t.rows[1].cells) > 4:
-                _set_text(t.rows[1].cells[4], row.similar_qty or "")
+            # «Количество / Quantity» — подпись в cells[4]; цифра стоит в последней ячейке.
+            if len(t.rows[1].cells) > 6:
+                _set_text(t.rows[1].cells[6], row.similar_qty or "")
         if len(t.rows) > 2:
             _set_text(t.rows[2].cells[2], row.detection_stage or "")
         if len(t.rows) > 3:
@@ -1143,8 +1328,8 @@ def export_docx(db: Session, user: dict[str, Any], ncr_id: uuid.UUID) -> bytes:
             _set_text(t.rows[4].cells[2], _yn(row.quarantine))
         if len(t.rows) > 5:
             _set_text(t.rows[5].cells[2], _yn(row.supplier_issue))
-            if len(t.rows[5].cells) > 3:
-                _set_text(t.rows[5].cells[3], f"№ ЗВИ / CAR № {row.car_number or ''}".strip())
+            if len(t.rows[5].cells) > 5:
+                _set_text(t.rows[5].cells[5], row.car_number or "")
         if len(t.rows) > 6 and len(t.rows[6].cells) > 1:
             _set_text(t.rows[6].cells[1], row.identification_remarks or "")
 
@@ -1211,10 +1396,12 @@ def export_docx(db: Session, user: dict[str, Any], ncr_id: uuid.UUID) -> bytes:
             cells = t.rows[ri].cells
             if len(cells) > 2:
                 _set_text(cells[2], _yn(yn))
-            if len(cells) > 4:
-                _set_text(cells[4], qty or "")
-            if len(cells) > 7:
-                _set_text(cells[7], docn or "")
+            if qty and len(cells) > 4:
+                label = cells[4].text.strip() or "Количество / Quantity"
+                _set_text(cells[4], f"{label}\n{qty}")
+            if docn and len(cells) > 7:
+                label = cells[7].text.strip() or "№ документа / Document №"
+                _set_text(cells[7], f"{label}\n{docn}")
         # §6 close-out: ФИО / дата / подпись — только после фактического закрытия.
         # closer_id назначается уже при создании NCR, но в бланк это не пишем заранее.
         closer = row.closer if row.closed_at else None

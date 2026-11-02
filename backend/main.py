@@ -25,6 +25,14 @@ from backend.routers import (
     department_workload,
     deletion_requests,
     edit_requests,
+    ecp,
+    devcon,
+    ta,
+    incoming_checks,
+    product_passports,
+    catalog,
+    stock,
+    shop,
     departments,
     dimash,
     entity_history,
@@ -32,6 +40,7 @@ from backend.routers import (
     inbox,
     integration,
     kpi,
+    meetings,
     dr,
     dwg,
     mr,
@@ -39,6 +48,7 @@ from backend.routers import (
     rw,
     ts,
     ack,
+    otk_datasheets,
     redline,
     wh,
     notifications,
@@ -53,9 +63,11 @@ from backend.routers import (
     request_types,
     requests,
     staff_positions,
+    statuses,
     tech_projects,
     users,
 )
+from backend.meeting_reminder_worker import run_meeting_reminder_job
 from backend.planner_reminder_worker import run_planner_reminder_job
 from backend.pr_reminder_worker import run_pr_reminder_job
 from backend.services import mail_service as _mail_service  # noqa: F401 — after_commit listeners
@@ -86,6 +98,7 @@ app.include_router(archive.router)
 app.include_router(kpi.router)
 app.include_router(chat.router)
 app.include_router(conference.router)
+app.include_router(meetings.router)
 app.include_router(notifications.router)
 app.include_router(partners.router)
 app.include_router(planner.router)
@@ -103,6 +116,15 @@ app.include_router(rw.router)
 app.include_router(wh.router)
 app.include_router(ts.router)
 app.include_router(ack.router)
+app.include_router(otk_datasheets.router)
+app.include_router(ecp.router)
+app.include_router(devcon.router)
+app.include_router(ta.router)
+app.include_router(incoming_checks.router)
+app.include_router(product_passports.router)
+app.include_router(catalog.router)
+app.include_router(stock.router)
+app.include_router(shop.router)
 app.include_router(redline.router)
 app.include_router(face.router)
 app.include_router(approvals.router)
@@ -112,6 +134,7 @@ app.include_router(projects.router)
 app.include_router(tech_projects.router)
 app.include_router(bom.router)
 app.include_router(profile.router)
+app.include_router(statuses.router)
 app.include_router(reports.router)
 app.include_router(audit.router)
 app.include_router(integration.router)
@@ -149,6 +172,26 @@ def startup() -> None:
         aps.ensure_pr_approval_route(db)
     finally:
         db.close()
+    try:
+        from backend.services import stock_service as stock_svc
+
+        stock_db = SessionLocal()
+        try:
+            stock_svc.ensure_backfill(stock_db)
+            stock_db.commit()
+        except Exception:
+            stock_db.rollback()
+            logger.exception("stock_backfill_failed", extra={"event": "stock.backfill_error"})
+        finally:
+            stock_db.close()
+    except Exception:
+        logger.exception("stock_backfill_failed", extra={"event": "stock.backfill_error"})
+    try:
+        from backend.integration.document_ingest import start_existing_backfill
+
+        start_existing_backfill()
+    except Exception:
+        logger.exception("ai_document_backfill_failed", extra={"event": "ai.ingest.error"})
 
     if settings.wiretech_embedded_scheduler_enabled:
         # A real first run is the heartbeat. Marking startup itself as a
@@ -170,6 +213,15 @@ def startup() -> None:
             "interval",
             minutes=1,
             id="planner_reminders",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            run_meeting_reminder_job,
+            "interval",
+            minutes=1,
+            id="meeting_reminders",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
@@ -199,6 +251,12 @@ def shutdown() -> None:
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
     return templates.TemplateResponse(request, "index.html")
+
+
+@app.get("/tg", response_class=HTMLResponse)
+def telegram_miniapp(request: Request):
+    """Отдельный фронт Telegram Mini App. Основной сайт не использует этот шаблон."""
+    return templates.TemplateResponse(request, "tg.html")
 
 
 @app.websocket("/ws/chat/{channel_id}")

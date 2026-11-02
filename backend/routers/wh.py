@@ -18,6 +18,46 @@ def wh_meta(request: Request, db: Session = Depends(get_db)):
     return ws.meta(db, user)
 
 
+@router.get("/journal")
+def wh_journal(
+    request: Request,
+    q: str = "",
+    deleted: bool = False,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return ws.list_issue_log(db, user, q, deleted=deleted)
+
+
+@router.post("/journal")
+def wh_journal_record(body: dict, request: Request, db: Session = Depends(get_db)):
+    user = require_user(request)
+    return ws.record_issue(db, user, body or {})
+
+
+@router.patch("/journal/{issue_id}")
+def wh_journal_update(issue_id: uuid.UUID, body: dict, request: Request, db: Session = Depends(get_db)):
+    user = require_user(request)
+    return ws.update_issue(db, user, issue_id, body or {})
+
+
+@router.post("/journal/{issue_id}/return")
+def wh_journal_return(issue_id: uuid.UUID, request: Request, db: Session = Depends(get_db)):
+    user = require_user(request)
+    return ws.return_issue(db, user, issue_id)
+
+
+@router.post("/journal/{issue_id}/delete")
+def wh_journal_delete(
+    issue_id: uuid.UUID,
+    body: dict,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = require_user(request)
+    return ws.delete_issue(db, user, issue_id, body or {})
+
+
 @router.get("")
 def list_whs(request: Request, db: Session = Depends(get_db)):
     user = require_user(request)
